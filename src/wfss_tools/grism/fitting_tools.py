@@ -16,7 +16,6 @@ __all__ = [
     "CDNNLS",
     "fnnls",
     "fennls",
-    "test_nnls",
     "_nnls_gram_cd",
     "_polish_active_set_gram",
     "_solve_nnls",
