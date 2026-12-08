@@ -1,5 +1,7 @@
 """Classes for sampling model seeds and spectral templates."""
 
+import io
+import json
 import multiprocessing
 import multiprocessing.pool
 from multiprocessing.managers import SharedMemoryManager
@@ -7,6 +9,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+import h5py
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
@@ -16,6 +19,117 @@ __all__ = [
     "TemplateSampler",
     # "GrizliTemplateSampler",
 ]
+
+
+def _numpy_json_default(obj: Any) -> Any:
+    """
+    Serialise NumPy arrays, NumPy scalars, and paths for JSON encoding.
+
+    Parameters
+    ----------
+    obj : Any
+        The object to convert into a JSON-serialisable representation.
+
+    Returns
+    -------
+    Any
+        A JSON-serialisable dictionary, scalar, or string representation of
+        ``obj``.
+
+    Raises
+    ------
+    TypeError
+        If ``obj`` is not a supported NumPy or `~pathlib.Path` type.
+    """
+    if isinstance(obj, np.ndarray):
+        return {"__ndarray__": obj.tolist(), "dtype": str(obj.dtype)}
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+
+def _encode_json_tuples(obj: Any) -> Any:
+    """
+    Recursively tag tuples so JSON round-trips preserve tuples and lists.
+
+    Parameters
+    ----------
+    obj : Any
+        The nested data structure to traverse and encode.
+
+    Returns
+    -------
+    Any
+        A copy of ``obj`` with all `tuple` instances wrapped in
+        ``{"__tuple__": [...]}`` mappings.
+    """
+    if isinstance(obj, tuple):
+        return {"__tuple__": [_encode_json_tuples(v) for v in obj]}
+    if isinstance(obj, list):
+        return [_encode_json_tuples(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _encode_json_tuples(v) for k, v in obj.items()}
+    return obj
+
+
+def _numpy_json_object_hook(data_dict: dict[str, Any]) -> Any:
+    """
+    Deserialise JSON objects containing tagged NumPy arrays and tuples.
+
+    Parameters
+    ----------
+    data_dict : dict[str, Any]
+        A decoded JSON dictionary passed by `json.loads`.
+
+    Returns
+    -------
+    Any
+        A reconstructed `~numpy.ndarray` or `tuple` if tagged, otherwise
+        ``data_dict`` unchanged.
+    """
+    if "__ndarray__" in data_dict:
+        return np.asarray(data_dict["__ndarray__"], dtype=data_dict["dtype"])
+    if "__tuple__" in data_dict:
+        return tuple(data_dict["__tuple__"])
+    return data_dict
+
+
+def dumps_numpy_json(data: dict[str, Any]) -> str:
+    """
+    Serialise a dictionary containing NumPy objects and tuples to JSON.
+
+    Parameters
+    ----------
+    data : dict[str, Any]
+        The dictionary to serialise. May contain nested `~numpy.ndarray`
+        objects, NumPy scalars, `tuple` instances, and `~pathlib.Path`
+        objects.
+
+    Returns
+    -------
+    str
+        A JSON-formatted string preserving array dtypes and tuples.
+    """
+    return json.dumps(_encode_json_tuples(data), default=_numpy_json_default)
+
+
+def loads_numpy_json(raw: str) -> dict[str, Any]:
+    """
+    Deserialise a JSON string containing tagged NumPy objects and tuples.
+
+    Parameters
+    ----------
+    raw : str
+        A JSON string produced by `dumps_numpy_json`.
+
+    Returns
+    -------
+    dict[str, Any]
+        The reconstructed dictionary with NumPy arrays and tuples restored.
+    """
+    return json.loads(raw, object_hook=_numpy_json_object_hook)
 
 
 class TemplateSampler:
@@ -32,11 +146,36 @@ class TemplateSampler:
         Any additional keyword parameters.
     """
 
+    sampler_type: str = "base"
+    _registry: dict[str, type["TemplateSampler"]] = {}
+
     def __init__(self, n_regions: int, seed: int = 2744, **kwargs):
 
+        self.n_regions = n_regions
         self.seed = seed
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """
+        Register subclasses in `TemplateSampler._registry`.
+
+        Parameters
+        ----------
+        **kwargs : Any
+            Keyword arguments forwarded to ``super().__init_subclass__``.
+        """
+        super().__init_subclass__(**kwargs)
+        if getattr(cls, "sampler_type", "base") != "base":
+            TemplateSampler._registry[cls.sampler_type] = cls
+
     def __enter__(self) -> Self:
+        """
+        Enter the runtime context for the template sampler.
+
+        Returns
+        -------
+        Self
+            The active sampler instance.
+        """
         return self
 
     def __del__(self) -> None:
@@ -55,6 +194,21 @@ class TemplateSampler:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        """
+        Exit the runtime context and clean up the multiprocessing pool.
+
+        Parameters
+        ----------
+        exc_type : type[BaseException] | None
+            The exception class, if an exception occurred within the
+            context.
+        exc_value : BaseException | None
+            The exception instance, if an exception occurred within the
+            context.
+        traceback : TracebackType | None
+            The traceback object, if an exception occurred within the
+            context.
+        """
         self.__del__()
 
     def close(self) -> None:
@@ -160,8 +314,110 @@ class TemplateSampler:
 
         raise NotImplementedError("Subclasses should implement this method.")
 
+    @classmethod
+    def load_from_hdf5(cls, group: h5py.Group) -> "TemplateSampler":
+        """
+        Reconstruct the appropriate subclass from an HDF5 group.
+
+        Parameters
+        ----------
+        group : h5py.Group
+            The HDF5 group created by `to_hdf5`.
+
+        Returns
+        -------
+        TemplateSampler
+            An initialised subclass instance.
+
+        Raises
+        ------
+        ValueError
+            If ``group.attrs["sampler_type"]`` is not registered in
+            `TemplateSampler._registry`.
+        """
+
+        sampler_type = group.attrs["sampler_type"]
+        if isinstance(sampler_type, bytes):
+            sampler_type = sampler_type.decode("utf-8")
+
+        if sampler_type not in cls._registry:
+            raise ValueError(
+                f"Unknown `sampler_type` '{sampler_type}'. Registered types: "
+                f"{list(cls._registry.keys())}"
+            )
+        return cls._registry[sampler_type].from_hdf5(group)
+
+    def to_hdf5(self, group: h5py.Group) -> None:
+        """
+        Serialise the sampler state into HDF5.
+
+        The serialised state should contain enough information that the
+        best fit spectra can be reconstructed without any external files.
+
+        Parameters
+        ----------
+        group : h5py.Group
+            Target HDF5 group in which all relevant datasets and
+            attributes will be written.
+        """
+        raise NotImplementedError("Subclasses should implement this method.")
+
+    @classmethod
+    def from_hdf5(cls, group: h5py.Group) -> Self:
+        """
+        Reconstruct a sampler instance from an HDF5 group.
+
+        Parameters
+        ----------
+        group : h5py.Group
+            The HDF5 group created by `to_hdf5`.
+
+        Returns
+        -------
+        Self
+            The reconstructed template sampler.
+        """
+        raise NotImplementedError("Subclasses should implement this method.")
+
 
 class GrizliTemplateSampler(TemplateSampler):
+    """
+    A version of `TemplateSampler` using empirical templates from `grizli`.
+
+    Parameters
+    ----------
+    posterior_dir : Path
+        The directory containing the ``*.h5`` region files used to
+        determine the spatial region IDs.
+    seed : int, optional
+        The base seed for all sampling, by default ``2744``.
+    cpu_count : int, optional
+        The number of CPUs to use for multiprocessing. Defaults to the
+        number returned by `~multiprocessing.cpu_count()`.
+    cache_all_spectra : bool, optional
+        Retained for interface compatibility with `TemplateSampler`
+        subclasses, by default ``True``.
+    veldisp : float, optional
+        The velocity dispersion (FWHM in km/s) passed to
+        `grizli.utils.load_templates` for narrow emission lines, by
+        default ``50``.
+    spec_wavs : NDArray[np.floating], optional
+        The wavelengths onto which the templates will be sampled, in
+        Angstroms. By default, this is set to
+        ``np.arange(10000.0, 23000.0, 22.5)``, covering the full range of
+        JWST/NIRISS.
+    apply_R_curve : bool, optional
+        Retained for interface compatibility with `TemplateSampler`
+        subclasses, by default ``False``.
+    redshift : float, optional
+        The redshift at which the templates are evaluated and redshifted,
+        by default ``0``.
+    apply_IGM : bool, optional
+        Whether to apply IGM attenuation when rescaling templates in
+        `grizli.utils.array_templates`, by default ``True``.
+    """
+
+    sampler_type: str = "grizli"
 
     def __init__(
         self,
@@ -170,11 +426,14 @@ class GrizliTemplateSampler(TemplateSampler):
         cpu_count: int = multiprocessing.cpu_count(),
         cache_all_spectra: bool = True,
         veldisp: float = 50,
-        spec_wavs: np.ndarray[float] = np.arange(10000.0, 23000.0, 22.5),
+        spec_wavs: NDArray[np.floating] = np.arange(10000.0, 23000.0, 22.5),
         apply_R_curve: bool = False,
         redshift: float = 0,
         apply_IGM: bool = True,
     ):
+        """
+        Initialise `GrizliTemplateSampler` and load redshifted `grizli` templates.
+        """
 
         super().__init__(seed)
 
@@ -279,53 +538,52 @@ class GrizliTemplateSampler(TemplateSampler):
 
     def gen_all_spectra_from_seeds(
         self,
-        model_seeds: np.ndarray[int],
-        extra_region_idxs: np.ndarray[int] | None = None,
+        model_seeds: NDArray[np.int_],
+        extra_region_idxs: NDArray[np.int_] | None = None,
         n_extra_samples: int = 0,
         shared_memory_manger: SharedMemoryManager | None = None,
         shared_memory_name: str | None = None,
-        shared_memory_shape: tuple[int] | None = None,
-        **kwargs,
-    ) -> tuple[str, tuple[int]] | None:
+        shared_memory_shape: tuple[int, ...] | None = None,
+        **kwargs: Any,
+    ) -> tuple[str, tuple[int, ...]] | None:
         """
         Generate all model spectra given a set of model seeds.
 
-        Optionally, generate ``n_extra_samples`` for each extra region
-        enumerated in ``extra_region_idxs``.
+        Templates indexed by ``model_seeds`` in `self.temp_flux_arr` are
+        tiled across all regions in `self.posterior_ids` and stored in
+        `self.model_spectra`.
 
         Parameters
         ----------
-        model_seeds : np.ndarray[int]
-            The set of model seeds. In `bagpipes`, these are interpreted
-            as being the row indices in the 2D posterior parameter array.
-        extra_region_idxs : np.ndarray[int] | None, optional
-            A set of indices of extra regions to sample, by default
-            ``None``.
+        model_seeds : NDArray[np.int_]
+            A 1D array of template indices in `self.temp_flux_arr`.
+        extra_region_idxs : NDArray[np.int_] | None, optional
+            Accepted for compatibility with `TemplateSampler`; currently
+            unused by this subclass. By default ``None``.
         n_extra_samples : int, optional
-            For each additional region sampled by ``extra_region_idxs``,
-            this number of additional models will be generated. This is
-            implemented by indexing the array of ``model_seeds``, and is
-            by default ``0``.
+            Accepted for compatibility with `TemplateSampler`; currently
+            unused by this subclass. By default ``0``.
         shared_memory_manger : SharedMemoryManager | None, optional
-            An instance of a SharedMemoryManager, by default ``None``. If
-            not ``None``, ``self.model_spectra`` will be copied into
-            shared memory, to allow direct access from other processes.
+            A manager used to allocate a shared memory buffer for
+            `self.model_spectra` during multiprocessing, by default
+            ``None``.
         shared_memory_name : str | None, optional
-            The name of the shared memory block to use. If ``None`` (the
-            default), a new object will be created.
-        shared_memory_shape : tuple[int] | None, optional
-            The shape of the shared memory block, by default ``None``.
-        **kwargs : dict, optional
+            The name of an existing shared memory block to populate
+            instead of allocating a new one. Must be supplied together
+            with ``shared_memory_shape``. By default ``None``.
+        shared_memory_shape : tuple[int, ...] | None, optional
+            The shape of the existing shared memory array corresponding
+            to ``shared_memory_name``, by default ``None``.
+        **kwargs : Any
             Any additional keyword arguments.
 
         Returns
         -------
-        shared_memory_name : str, optional
-            The name of the shared memory block. Only returned if
-            ``shared_memory_manager`` is not ``None``.
-        shared_memory_shape : tuple[int], optional
-            The shape of the shared memory block. Only returned if
-            ``shared_memory_manager`` is not ``None``.
+        tuple[str, tuple[int, ...]] | None
+            If ``shared_memory_manger`` is provided, returns
+            ``(name, shape)`` containing the shared memory block name and
+            array shape of the populated spectra. Otherwise returns
+            ``None``.
         """
 
         # all_models = np.zeros(
@@ -371,27 +629,24 @@ class GrizliTemplateSampler(TemplateSampler):
     def gen_emline_spectra(
         self,
         emline: str | ArrayLike | None,
-    ):
+    ) -> None:
         """
-        Generate emission line spectra from `self.model_params`.
+        Generate emission line spectra from the loaded `grizli` templates.
 
-        This method expects both `self.model_params` and
-        `self.model_line_fluxes` to exist, so must typically be run after
-        `self.gen_spectra_from_params()`, or
-        `self.gen_all_spectra_from_seeds()`.
+        Selects matching narrow, broad, and AGN line templates from
+        `self.temp_flux_arr` (zeroing out continuum and unselected lines),
+        tiles them across `self.posterior_ids`, and stores the result in
+        `self.model_emline_spectra`.
 
         Parameters
         ----------
         emline : str | ArrayLike | None
-            The names of one or more emission lines, for which a resampled
-            spectrum will be calculated on the same wavelength grid as
-            `self.model_spectra`. The names are based on the
-            `Cloudy <https://www.nublado.org/>`__ naming convention (see
-            `here
-            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html\
-#getting-observables-line-fluxes>`__
-            for more details). If ``None``, then all emission lines will
-            be modelled.
+            The `grizli` name(s) of one or more emission lines (e.g.
+            ``"Ha"``, ``"OIII-5007"``, ``"Hb"``) to retain in the output
+            spectra. If ``"line Ha"`` is present, ``"line NII"`` is also
+            included; ``"OIII-5007"`` is mapped to ``"OIII"``. If
+            ``None``, all emission line templates indicated by
+            `self.temp_is_line` are included.
         """
 
         if emline is None:
@@ -423,13 +678,13 @@ class GrizliTemplateSampler(TemplateSampler):
         return
 
     def gen_model_seeds_from_iter(
-        self, iter_seed: int, n_samples: int, n_extra_regions: int = 0, **kwargs
-    ) -> tuple[np.ndarray[int], np.ndarray[int]]:
+        self, iter_seed: int, n_samples: int, n_extra_regions: int = 0, **kwargs: Any
+    ) -> tuple[NDArray[np.int_], NDArray[np.int_]]:
         """
         Construct a list of model seeds for a given iteration.
 
-        This class does not implement model variation, so each iteration
-        will return identical model seeds.
+        This class does not implement stochastic model variation, so each
+        iteration returns sequential template indices starting from ``0``.
 
         Parameters
         ----------
@@ -438,18 +693,18 @@ class GrizliTemplateSampler(TemplateSampler):
             iterations already performed.
         n_samples : int
             The number of model seeds to generate.
-        n_extra_regions : int
+        n_extra_regions : int, optional
             The number of additional regions that will be sampled, by
             default ``0``.
-        **kwargs : dict
+        **kwargs : Any
             Any additional keyword parameters.
 
         Returns
         -------
-        model_seeds : np.ndarray[int]
-            The list of model seeds.
-        extra_region_idxs : np.ndarray[int]
-            The indices of the additional regions to sample.
+        model_seeds : NDArray[np.int_]
+            The 1D array of template indices.
+        extra_region_idxs : NDArray[np.int_]
+            A zero-filled 1D array of length ``n_extra_regions``.
         """
 
         return np.arange(self.temp_flux_arr.shape[0])[:n_samples].astype(int), np.zeros(
@@ -458,8 +713,80 @@ class GrizliTemplateSampler(TemplateSampler):
 
         # self.initialise_process_pool(self.cpu_count)
 
+    def to_hdf5(self, group: h5py.Group) -> None:
+        """
+        Serialise empirical `grizli` templates and metadata to HDF5.
 
-def _test_process_affinity(task_id):
+        Parameters
+        ----------
+        group : h5py.Group
+            Target HDF5 group in which datasets and attributes will be written.
+        """
+
+        group.attrs["sampler_type"] = self.sampler_type
+        group.attrs["veldisp"] = self.veldisp
+        group.attrs["seed"] = self.seed
+
+        str_dtype = h5py.string_dtype(encoding="utf-8")
+        group.create_dataset(
+            "posterior_ids",
+            data=np.asarray([str(x) for x in self.posterior_ids], dtype=object),
+            dtype=str_dtype,
+        )
+        group.create_dataset(
+            "temp_names",
+            data=np.asarray([str(x) for x in self.temp_names], dtype=object),
+            dtype=str_dtype,
+        )
+        group.create_dataset("spec_wavs", data=self.spec_wavs)
+        group.create_dataset(
+            "temp_flux_arr", data=self.temp_flux_arr, compression="gzip"
+        )
+        group.create_dataset("temp_is_line", data=self.temp_is_line)
+
+    @classmethod
+    def from_hdf5(cls, group: h5py.Group) -> Self:
+        """
+        Reconstruct `GrizliTemplateSampler` from a saved HDF5 group.
+
+        Parameters
+        ----------
+        group : h5py.Group
+            The HDF5 group written by `to_hdf5`.
+
+        Returns
+        -------
+        Self
+            A standalone `GrizliTemplateSampler` initialised with the
+            saved templates and metadata.
+        """
+
+        obj = cls.__new__(cls)
+        TemplateSampler.__init__(
+            obj,
+            n_regions=len(group["posterior_ids"]),
+            seed=int(group.attrs.get("seed", 2744)),
+        )
+        obj.cpu_count = multiprocessing.cpu_count()
+        obj.veldisp = float(group.attrs["veldisp"])
+        obj.posterior_ids = list(group["posterior_ids"].asstr()[:])
+        obj.temp_names = group["temp_names"].asstr()[:]
+        obj.spec_wavs = group["spec_wavs"][:]
+        obj.temp_flux_arr = group["temp_flux_arr"][:]
+        obj.temp_is_line = group["temp_is_line"][:].astype(bool)
+        obj.Ntemp = obj.temp_flux_arr.shape[0]
+        return obj
+
+
+def _test_process_affinity(task_id: int) -> None:
+    """
+    Print the current process and its CPU affinity mask for debugging.
+
+    Parameters
+    ----------
+    task_id : int
+        An identifier for the worker task being inspected.
+    """
 
     import psutil
 
