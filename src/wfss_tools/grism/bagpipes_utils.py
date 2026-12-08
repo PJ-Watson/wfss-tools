@@ -12,7 +12,7 @@ import numpy as np
 from bagpipes import config
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, air_to_vac
 from grizli.utils_numba.interp import interp_conserve_c
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.grism import float_dtype
 from wfss_tools.grism.samplers import (
@@ -25,7 +25,7 @@ __all__ = ["BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
 
 
 def init_bagpipes_spec_gen(
-    fit_instructions: dict, veldisp: float, spec_wavs: np.ndarray[float]
+    fit_instructions: dict, veldisp: float, spec_wavs: NDArray[np.floating]
 ):
     """
     Initialise an instance of the bagpipes spectral generator.
@@ -39,7 +39,7 @@ def init_bagpipes_spec_gen(
         generated.
     veldisp : float
         The velocity dispersion of the model galaxy in km/s.
-    spec_wavs : np.ndarray[float]
+    spec_wavs : ndarray of float, shape (n_wavs,)
         The wavelengths onto which the spectrum will be sampled, in
         Angstroms.
     """
@@ -56,11 +56,11 @@ class BagpipesTemplateSampler(TemplateSampler):
 
     Parameters
     ----------
-    posterior_ids : ArrayLike
+    posterior_ids : array_like, shape (n_regions,)
         IDs for the posterior files, corresponding to each spatial region.
-    fit_instructions : dict | None, optional
+    fit_instructions : dict, optional
         Model configuration dictionary passed to `BagpipesSpecGenerator`.
-    posterior_dir : Path | None, optional
+    posterior_dir : Path, optional
         The directory containing the posterior ``*.h5`` files.
     seed : int, optional
         The base seed for all sampling, by default ``2744``.
@@ -69,10 +69,11 @@ class BagpipesTemplateSampler(TemplateSampler):
         number returned by `~multiprocessing.cpu_count()`.
     cache_all_spectra : bool, optional
         If ``True`` (default), then on initialisation all possible spectra
-        will be pre-generated. If ``False``, these will be generated
-        on-the-fly during sampling. Which is more efficient depends on
-        whether the total number of spectra is substantially lower than
-        the number of spectra that may be sampled during fitting.
+        will be pre-generated. If ``False``, these will be generated and
+        cached on-the-fly during sampling. Which is more efficient depends
+        on whether the total number of unique spectra is substantially
+        lower than the number of spectra that may be sampled during
+        fitting.
 
         TODO: Inlcude this explanation somewhere
         Why not cache spectra when generating the model atlas? bagpipes
@@ -81,7 +82,7 @@ class BagpipesTemplateSampler(TemplateSampler):
     veldisp : float, optional
         The velocity dispersion of the model galaxy in km/s, by default
         ``50``.
-    spec_wavs : np.ndarray[float], optional
+    spec_wavs : ndarray of float, shape (n_wavs,), optional
         The wavelengths onto which the spectrum will be sampled, in
         Angstroms. By default, this is set to
         ``np.arange(10000.0, 23000.0, 22.5)``, covering the full range of
@@ -103,7 +104,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         cpu_count: int = multiprocessing.cpu_count(),
         cache_all_spectra: bool = True,
         veldisp: float = 50,
-        spec_wavs: np.ndarray[float] | None = None,
+        spec_wavs: NDArray[np.floating] | None = None,
         apply_R_curve: bool = False,
     ):
 
@@ -182,22 +183,79 @@ class BagpipesTemplateSampler(TemplateSampler):
         self.line_names = np.array(config.line_names)
         self.line_wavs_rf = np.array(config.line_wavs)
 
-        self.all_model_spectra = None
-        self.all_model_line_fluxes = None
+        n_unique = len(self.all_model_params)
+        self.all_model_spectra = np.empty(
+            (n_unique, len(self.spec_wavs)), dtype=float_dtype
+        )
+        self.all_model_line_fluxes = np.empty(
+            (n_unique, len(self.line_names)), dtype=np.float64
+        )
+        self._cached_mask = np.zeros(n_unique, dtype=bool)
 
         if self.cache_all_spectra:
+            self._populate_cache_indices(np.arange(n_unique, dtype=np.intp))
 
-            self.all_model_spectra, self.all_model_line_fluxes = (
-                self.gen_spectra_from_params(self.all_model_params)
+            if hasattr(self, "_process_pool"):
+                self._process_pool.close()
+                self._process_pool.terminate()
+                del self._process_pool
+
+    def _populate_cache_indices(self, unique_idxs: NDArray[np.intp]) -> None:
+        """
+        Synthesise and cache any `all_model_params` rows not yet evaluated.
+
+        Parameters
+        ----------
+        unique_idxs : ndarray of int, shape (n_unique,)
+            Row indices into `self.all_model_params` to evaluate, if not
+            already cached.
+        """
+
+        missing = unique_idxs[~self._cached_mask[unique_idxs]]
+        if len(missing) == 0:
+            return
+
+        params_to_run = self.all_model_params[missing]
+        if self.cpu_count <= 1 or len(missing) == 1:
+            gen = self.dummy_spec_gen
+            results = [
+                gen.sample_spec(p, return_line_fluxes=True) for p in params_to_run
+            ]
+        else:
+            if not hasattr(self, "_process_pool"):
+                self.initialise_process_pool(self.cpu_count)
+            results = self.process_pool.map(
+                self.worker_gen_spec_and_fluxes, params_to_run
             )
 
-    @staticmethod
-    def _as_void_rows(arr: np.ndarray) -> np.ndarray:
-        """
-        View a 2D contiguous numeric array as a 1D array of fixed-size row records.
+        spec_lists, line_flux_dicts = zip(*results)
+        self.all_model_spectra[missing] = np.asarray(spec_lists, dtype=float_dtype)
+        self.all_model_line_fluxes[missing] = np.array(
+            [[d.get(k, np.nan) for k in self.line_names] for d in line_flux_dicts],
+            dtype=np.float64,
+        )
+        self._cached_mask[missing] = True
 
-        Enables O(N log N) C-level `np.unique`, `np.argsort`, and `np.searchsorted`
-        across parameter rows without string serialization.
+    @staticmethod
+    def _as_void_rows(arr: NDArray[np.floating]) -> NDArray[np.void]:
+        """
+        View a 2D numeric array as a 1D array of fixed-size row records.
+
+        Enables O(N log N) level `np.unique`, `np.argsort`, and
+        `np.searchsorted` operations across parameter rows, without
+        string serialization.
+
+        Parameters
+        ----------
+        arr : ndarray of float, shape (n_rows, n_cols)
+            A 2D numeric array whose rows will be viewed as fixed-size
+            records.
+
+        Returns
+        -------
+        void_rows : ndarray of void, shape (n_rows,)
+            A 1D view of ``arr`` with each row packed into a single
+            ``np.void`` element.
         """
         arr_c = np.ascontiguousarray(arr, dtype=np.float64) + 0.0
         row_dtype = np.dtype((np.void, arr_c.dtype.itemsize * arr_c.shape[1]))
@@ -281,6 +339,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         obj.spec_wavs = group["spec_wavs"][:]
         obj.fit_instructions = loads_numpy_json(group.attrs["fit_instructions_json"])
         obj.cache_all_spectra = True
+        obj._cached_mask = np.empty(0, dtype=bool)
 
         if "model_params" in group:
             dset = group["model_params"]
@@ -304,15 +363,15 @@ class BagpipesTemplateSampler(TemplateSampler):
 
     def gen_all_spectra_from_seeds(
         self,
-        model_seeds: np.ndarray[int],
-        extra_region_idxs: np.ndarray[int] | None = None,
+        model_seeds: NDArray[np.int_],
+        extra_region_idxs: NDArray[np.int_] | None = None,
         n_extra_samples: int = 0,
         return_params: bool = False,
         shared_memory_manger: SharedMemoryManager | None = None,
         shared_memory_name: str | None = None,
-        shared_memory_shape: tuple[int] | None = None,
+        shared_memory_shape: tuple[int, ...] | None = None,
         **kwargs,
-    ) -> tuple[str, tuple[int]] | None:
+    ) -> tuple[str, tuple[int, ...]] | NDArray[np.float64] | None:
         """
         Generate all model spectra given a set of model seeds.
 
@@ -326,10 +385,10 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Parameters
         ----------
-        model_seeds : np.ndarray[int]
+        model_seeds : ndarray of int, shape (n_samples,)
             A 1D array of sample indices within each region's posterior
             to evaluate.
-        extra_region_idxs : np.ndarray[int] | None, optional
+        extra_region_idxs : ndarray of int, shape (n_extra_regions,), optional
             Index offsets specifying additional spatial regions from
             which to draw extra posterior samples for each region, by
             default ``None``.
@@ -341,15 +400,15 @@ class BagpipesTemplateSampler(TemplateSampler):
             If ``True``, return the selected parameter array without
             generating spectra or updating instance attributes. By
             default ``False``.
-        shared_memory_manger : SharedMemoryManager | None, optional
+        shared_memory_manger : SharedMemoryManager, optional
             A manager used to allocate a shared memory buffer for
             `self.model_spectra` during multiprocessing, by default
             ``None``.
-        shared_memory_name : str | None, optional
+        shared_memory_name : str, optional
             The name of an existing shared memory block to populate
             instead of allocating a new one. Must be supplied together
             with ``shared_memory_shape``. By default ``None``.
-        shared_memory_shape : tuple[int] | None, optional
+        shared_memory_shape : tuple of int, optional
             The shape of the existing shared memory array corresponding
             to ``shared_memory_name``, by default ``None``.
         **kwargs : dict
@@ -357,12 +416,14 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Returns
         -------
-        tuple[str, tuple[int]] | np.ndarray[float] | None
-            If ``return_params`` is ``True``, returns an array of
-            selected model parameters. If ``shared_memory_manger`` is
-            provided, returns ``(name, shape)`` containing the shared
-            memory block name and array shape of the populated spectra.
-            Otherwise returns ``None``.
+        shm_info : tuple of (str, tuple of int) or None
+            If ``shared_memory_manger`` is provided, returns
+            ``(name, shape)`` containing the shared memory block name and
+            array shape of the populated spectra. Otherwise returns
+            ``None``.
+        selected_params : ndarray of float, shape (n_regions, n_total_samples, n_params)
+            Returned instead of ``shm_info`` when ``return_params`` is
+            ``True``.
         """
         # If restored from HDF5 without posterior_dir, reuse cached best-fit spectra
         if (
@@ -447,13 +508,17 @@ class BagpipesTemplateSampler(TemplateSampler):
         )
 
         # Keep 2D (n_unique_models, n_params) shape intact
-        model_spectra, model_line_fluxes = self.gen_spectra_from_params(
-            self.all_model_params[unique_models]
+        self.last_model_ids = all_models
+        unique_models, unique_models_inv = np.unique(
+            all_models.ravel(), return_inverse=True
         )
+        self._populate_cache_indices(unique_models)
 
-        self.model_spectra = model_spectra[unique_models_inv]
-        self.model_line_fluxes = model_line_fluxes[unique_models_inv]
-        self.model_params = self.model_params[unique_models_inv]
+        self.model_spectra = self.all_model_spectra[unique_models][unique_models_inv]
+        self.model_line_fluxes = self.all_model_line_fluxes[unique_models][
+            unique_models_inv
+        ]
+        self.model_params = self.all_model_params[unique_models][unique_models_inv]
 
         if shared_memory_manger is not None:
             if (shared_memory_name is not None) and (shared_memory_shape is not None):
@@ -484,8 +549,8 @@ class BagpipesTemplateSampler(TemplateSampler):
         return
 
     def gen_spectra_from_params(
-        self, params_array: np.ndarray[float]
-    ) -> tuple[np.ndarray[float], np.ndarray[float]]:
+        self, params_array: NDArray[np.floating]
+    ) -> tuple[NDArray[np.floating], NDArray[np.float64]]:
         """
         Generate resampled spectra from a 2D array of bagpipes parameters.
 
@@ -494,19 +559,19 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Parameters
         ----------
-        params_array : np.ndarray[float]
-            A 2D ``(m x n_params)`` array of model parameter vectors,
-            following the setup specified in `self.fit_instructions`.
+        params_array : ndarray of float, shape (m, n_params)
+            A 2D array of model parameter vectors, following the setup
+            specified in `self.fit_instructions`.
 
         Returns
         -------
-        model_spectra : np.ndarray[float]
-            An ``(m x n)`` array of resampled spectra, for ``m`` models in
-            ``params_array``. The length of the spectra ``n`` is
+        model_spectra : ndarray of float, shape (m, n_wavs)
+            An array of resampled spectra, for ``m`` models in
+            ``params_array``. The length of the spectra ``n_wavs`` is
             determined by ``self.spec_wavs``.
-        model_line_fluxes : np.ndarray[float]
-            An ``(m x l)`` array of emission line fluxes, for ``m`` models
-            in ``params_array`` and ``l`` emission lines in
+        model_line_fluxes : ndarray of float, shape (m, n_lines)
+            An array of emission line fluxes, for ``m`` models in
+            ``params_array`` and ``n_lines`` emission lines in
             `bagpipes.config.line_names`.
         """
 
@@ -562,7 +627,7 @@ class BagpipesTemplateSampler(TemplateSampler):
     def gen_emline_spectra(
         self,
         emline: str | ArrayLike | None,
-    ):
+    ) -> None:
         """
         Generate emission line spectra from `self.model_params`.
 
@@ -573,7 +638,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Parameters
         ----------
-        emline : str | ArrayLike | None
+        emline : str or array_like of str, shape (n_lines,), optional
             The names of one or more emission lines, for which a resampled
             spectrum will be calculated on the same wavelength grid as
             `self.model_spectra`. The names are based on the
@@ -716,19 +781,19 @@ class BagpipesTemplateSampler(TemplateSampler):
 
     @staticmethod
     def worker_gen_spec_and_fluxes(
-        param_vector: np.ndarray[float],
-    ) -> tuple[np.ndarray[float], dict]:
+        param_vector: NDArray[np.floating],
+    ) -> tuple[NDArray[np.floating], dict[str, float]]:
         """
         Generate a spectrum and emission line fluxes using `bagpipes`.
 
         Parameters
         ----------
-        param_vector : np.ndarray[float]
+        param_vector : ndarray of float, shape (n_params,)
             A 1D float array of input model parameters.
 
         Returns
         -------
-        model_spectrum : np.ndarray[float]
+        model_spectrum : ndarray of float, shape (n_wavs,)
             The model spectrum, generated on the wavelength grid used to
             initialise `spec_generator`.
         line_fluxes : dict
@@ -738,7 +803,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         return spec_generator.sample_spec(param_vector, return_line_fluxes=True)
 
     @staticmethod
-    def load_model_params(posterior_path: Path) -> np.ndarray:
+    def load_model_params(posterior_path: Path) -> NDArray[np.float64]:
         """
         Load a 2D array of samples from a bagpipes posterior object.
 
@@ -751,7 +816,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Returns
         -------
-        np.ndarray
+        ndarray of float, shape (n_samples, n_params)
             A 2D array of model parameters.
         """
 
@@ -788,7 +853,7 @@ class BagpipesTemplateSampler(TemplateSampler):
     @staticmethod
     def add_niriss_R_curve(
         fit_instructions: dict, wav_sampling: float = 100, wav_increment: float = 94
-    ):
+    ) -> None:
         """
         Add the NIRISS spectral resolution curve to the model components.
 
@@ -819,7 +884,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
     def gen_model_seeds_from_iter(
         self, iter_seed: int, n_samples: int, n_extra_regions: int = 0, **kwargs
-    ) -> tuple[np.ndarray[int], np.ndarray[int]]:
+    ) -> tuple[NDArray[np.int_], NDArray[np.int_]]:
         """
         Construct a list of model seeds for a given iteration.
 
@@ -830,7 +895,7 @@ class BagpipesTemplateSampler(TemplateSampler):
             iterations already performed.
         n_samples : int
             The number of model seeds to generate.
-        n_extra_regions : int
+        n_extra_regions : int, optional
             The number of additional regions that will be sampled, by
             default ``0``.
         **kwargs : dict
@@ -838,9 +903,9 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Returns
         -------
-        model_seeds : np.ndarray[int]
+        model_seeds : ndarray of int, shape (n_samples,)
             The list of model seeds.
-        extra_region_idxs : np.ndarray[int]
+        extra_region_idxs : ndarray of int, shape (n_extra_regions,)
             The indices of the additional regions to sample.
         """
 
@@ -860,7 +925,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         return model_seeds, extra_region_idxs
 
-    def initialise_process_pool(self, cpu_count: int):
+    def initialise_process_pool(self, cpu_count: int) -> None:
         """
         Initialise a pool of processes.
 
