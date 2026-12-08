@@ -113,7 +113,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         self.posterior_ids = posterior_ids
         self.posterior_dir = posterior_dir
-        self.cpu_count = cpu_count
+        self.cpu_count = multiprocessing.cpu_count() if cpu_count < 0 else cpu_count
 
         self.cache_all_spectra = cache_all_spectra
 
@@ -640,7 +640,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         for wav_idx, line_idx in zip(wav_idxs, emline_idxs):
             width = (model_wavs_rf[wav_idx + 1] - model_wavs_rf[wav_idx - 1]) / 2
 
-            line_templates[:, wav_idx] = unique_line_fluxes[:, line_idx] / width
+            line_templates[:, wav_idx] += unique_line_fluxes[:, line_idx] / width
 
         # Replicate the same sampling used within bagpipes
         if "veldisp" in list(self.model_comp):

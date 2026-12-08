@@ -7,7 +7,7 @@ import multiprocessing.pool
 from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 import h5py
 import numpy as np

@@ -863,6 +863,7 @@ class MultiRegionFit:
             self.n_samples + (self.n_shifted * self.n_shifted_samples)
         )
 
+        cpu_count = multiprocessing.cpu_count() if cpu_count < 0 else cpu_count
         self.initialise_process_pool(cpu_count)
 
         self.stacked_A[: self.temp_offset] = A[:, self.MB.fit_mask]
@@ -1038,11 +1039,10 @@ class MultiRegionFit:
                 )
 
                 # Remove any negative or zero templates
-                summed_temps = np.sum(self.stacked_A, axis=1)
+                ok_temp = np.ones(self.stacked_A.shape[0], dtype=bool)
+                summed_temps = np.sum(self.stacked_A[self.temp_offset :], axis=1)
 
-                # print (summed_temps.shape, y.shape)
-                # exit()
-                ok_temp = summed_temps > 0
+                ok_tmpl = summed_temps > 0
 
                 # TODO: finding which of the forward modelled templates are unique is
                 # the main bottleneck here. We make the assumption that the sum is
@@ -1050,9 +1050,9 @@ class MultiRegionFit:
                 # print (np.isnan(self.stacked_A).sum())
                 # _, unique_idxs = np.unique(self.stacked_A, axis=0, return_index=True)
                 _, unique_idxs = np.unique(summed_temps, return_index=True)
-                unique_temp_mask = np.zeros(self.stacked_A.shape[0], dtype=bool)
+                unique_temp_mask = np.zeros_like(ok_tmpl)
                 unique_temp_mask[unique_idxs] = True
-                ok_temp &= unique_temp_mask
+                ok_temp[self.temp_offset :] = ok_tmpl & unique_temp_mask
 
                 out_coeffs = np.zeros(self.stacked_A.shape[0])
 
@@ -1137,10 +1137,6 @@ class MultiRegionFit:
                         stacked_Ax, y, _nnls_i
                     )
 
-                # coeffs *= temp_norm
-                # self.stacked_A *= temp_norm[:,None]
-                coeffs[: self.MB.N] -= pedestal
-
                 t2 = time()
                 log_with_offset(
                     LINE_UP + f"NNLS fitting...         DONE in {t2-t1:.3f}s",
@@ -1148,6 +1144,9 @@ class MultiRegionFit:
                 )
 
                 out_coeffs[ok_temp] = coeffs
+                if fit_background:
+                    out_coeffs[: self.MB.N] -= pedestal
+
                 stacked_modelf = np.dot(out_coeffs, self.stacked_A)
                 chi2 = np.nansum(
                     (
@@ -1185,7 +1184,7 @@ class MultiRegionFit:
 
         # There must be a better way to obtain the coefficients, but
         # slicing tables is not entirely straightforward
-        best_iter = np.argmin(output_table["chi2"])
+        best_iter = np.nanargmin(output_table["chi2"])
         out_coeffs = np.asarray(
             [
                 i
@@ -1399,7 +1398,7 @@ class MultiRegionFit:
                 ),
             ]
             for h in hdus:
-                k = f"{self.MB.beams[0].grism.pupil}-{self.MB.beams[0].grism.filter}"
+                k = f"{self.MB.beams[ib].grism.pupil}-{self.MB.beams[ib].grism.filter}"
                 h.header["EXTVER"] = ib
                 h.header["RA"] = (self.ra, "Right ascension")
                 h.header["DEC"] = (self.dec, "Declination")
@@ -1894,7 +1893,7 @@ class MultiRegionFit:
     #     )
 
     @property
-    def process_pool(self) -> multiprocessing.Pool():
+    def process_pool(self) -> multiprocessing.pool.Pool():
         """The pool of workers for all multiprocessing (`~multiprocessing.Pool`, read-only)."""
         return self._process_pool
 
