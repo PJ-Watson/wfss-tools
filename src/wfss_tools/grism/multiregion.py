@@ -1,35 +1,32 @@
 """
-Functions and classes related to multi-region grism fitting.
+The core routines for orchestrating a multi-region fit to WFSS data.
 """
+
+from __future__ import annotations
 
 import io
 import multiprocessing
 import os
-import sys
-import traceback
-from copy import deepcopy
-from functools import partial
-from multiprocessing import shared_memory
-from multiprocessing.managers import SharedMemoryManager
 from os import PathLike
 from pathlib import Path
 from time import time
+from types import TracebackType
+from typing import Any, Self
 
 import h5py
 import numpy as np
 import scipy.optimize
+import scipy.sparse as sp
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
-from grizli import utils as grizli_utils
-from grizli.model import BeamCutout
-from grizli.multifit import MultiBeam, drizzle_to_wavelength
 from numba import jit
-from numpy.typing import ArrayLike
-from reproject import reproject_interp
+from numpy.typing import ArrayLike, NDArray
 from tqdm import tqdm
 
 from wfss_tools.grism import float_dtype
+from wfss_tools.grism.backends.base import LineModelData, SpectralDataModel
+from wfss_tools.grism.fitting_tools import _solve_nnls
 from wfss_tools.grism.samplers import (
     TemplateSampler,
     dumps_numpy_json,
@@ -46,15 +43,13 @@ from wfss_tools.grism.utils import (
 from wfss_tools.pipeline.reduction import recursive_merge
 from wfss_tools.sed.core_2d import SEDFitResult
 
-"""
-TODO: remove logic from _gen functions. Instead create template IDs as
-`{seg_id}-{model_id}`.
-Simplify model generation and combine output table columns into "tempID".
-"""
+__all__ = [
+    "DEFAULT_PLINE",
+    "MultiRegionFit",
+    "deduplicate_region_spectra",
+]
 
-__all__ = ["MultiRegionFit", "DEFAULT_PLINE"]
-
-DEFAULT_PLINE = {
+DEFAULT_PLINE: dict[str, Any] = {
     "pixscale": 0.06,
     "pixfrac": 1.0,
     "size": 5,
@@ -62,33 +57,149 @@ DEFAULT_PLINE = {
 }
 
 
-class MultiRegionFit:
+def _resolve_cpu_count(cpu_count: int) -> int:
     """
-    A multi-region version of `grizli.multifit.MultiBeam`.
+    Resolve the number of CPUs (processes) to use.
 
     Parameters
     ----------
-    config : dict | PathLike
+    cpu_count : int
+        Requested number of CPUs. Values less than ``0`` resolve to
+        `multiprocessing.cpu_count()`.
+
+    Returns
+    -------
+    int
+        A positive integer CPU count (at least ``1``).
+    """
+    if cpu_count < 0:
+        return multiprocessing.cpu_count()
+    return max(1, int(cpu_count))
+
+
+def _safe_invert(
+    matrix: NDArray[np.floating], rcond: float = 1e-12
+) -> NDArray[np.floating]:
+    """
+    Invert a symmetric matrix, falling back to the pseudo-inverse.
+
+    Parameters
+    ----------
+    matrix : ndarray of float, shape (n, n)
+        Square symmetric matrix to invert.
+    rcond : float, optional
+        Cutoff for small singular values passed to `numpy.linalg.pinv`
+        if ``matrix`` is singular, by default ``1e-12``.
+
+    Returns
+    -------
+    inv_matrix : ndarray of float, shape (n, n)
+        The inverse or pseudo-inverse of ``matrix``.
+    """
+    try:
+        return np.linalg.inv(matrix)
+    except np.linalg.LinAlgError:
+        return np.linalg.pinv(matrix, rcond=rcond)
+
+
+def deduplicate_region_spectra(
+    model_spectra: NDArray[np.floating],
+    template_ids: NDArray[np.integer] | None = None,
+) -> NDArray[np.bool_]:
+    """
+    Build a mask of unique positive templates within each spatial region.
+
+    This should be run prior to dispersion, identifying the first
+    occurrence of each unique, strictly positive template *within*
+    each spatial region.
+
+    Parameters
+    ----------
+    model_spectra : ndarray of float, shape (n_regions, n_samples, n_wavs)
+        The 3D array of model template spectra per spatial region.
+    template_ids : ndarray of int, shape (n_regions, n_samples), optional
+        An optional 2D array of integer template IDs, enabling an exact
+        lookup without comparing template spectra. By default ``None``.
+
+    Returns
+    -------
+    ndarray of bool, shape (n_regions, n_samples)
+        A boolean mask selecting the first occurrence of each unique,
+        strictly positive template in each region.
+    """
+    n_regions, n_samples, _ = model_spectra.shape
+    keep = np.zeros((n_regions, n_samples), dtype=bool)
+    has_flux = np.any(model_spectra > 0.0, axis=-1)
+
+    if template_ids is not None and template_ids.shape == (n_regions, n_samples):
+        for r in range(n_regions):
+            seen: set[int] = set()
+            for s in range(n_samples):
+                if not has_flux[r, s]:
+                    continue
+                tid = int(template_ids[r, s])
+                if tid not in seen:
+                    seen.add(tid)
+                    keep[r, s] = True
+        return keep
+
+    sums = np.sum(model_spectra, axis=-1)
+    for r in range(n_regions):
+        for s in range(n_samples):
+            if not has_flux[r, s] or sums[r, s] <= 0.0:
+                continue
+            is_dup = False
+            for prev in range(s):
+                if keep[r, prev] and sums[r, prev] == sums[r, s]:
+                    if np.array_equal(model_spectra[r, prev], model_spectra[r, s]):
+                        is_dup = True
+                        break
+            if not is_dup:
+                keep[r, s] = True
+    return keep
+
+
+class MultiRegionFit:
+    """
+    A multi-region spectral fitter for WFSS data.
+
+    This does not depend on any specific instrument or data format, and
+    primarily serves to link together other modules (such as a template
+    sampler and a data backend).
+
+    If the data backend supports sparse matrices for forward modelling
+    (currently implemented in `GrizliBeamBackend`), spectral templates
+    are dispersed directly into a reusable compressed sparse column (CSC)
+    matrix for `adelie.matrix.sparse`, avoiding the allocation of a large,
+    dense array (previously named `stacked_A`).
+
+    Parameters
+    ----------
+    config : dict or PathLike
         Either a dictionary, or the TOML-formatted configuration file
         containing the parameters to use for the grism fit.
     obj_id : int
         The object ID number to fit.
     obj_z : float
         The redshift at which the object should be fitted.
-    beam_path : PathLike | None, optional
+    beam_path : PathLike, optional
         The location of the aligned/stacked ``*beams.fits`` file produced
         by Stage 1. If ``None`` (default), defaults to
         ``<out_dir>/binned_data/<field_name>_<obj_id:0>5>.beams.fits``.
-    binned_data_path : PathLike | None, optional
+    binned_data_path : PathLike, optional
         The location of the binned photometry and segmentation map FITS
         file produced by Stage 1. Required before calling `run_all` or
         `fit_at_z`.
-    template_sampler : TemplateSampler | None, optional
+    template_sampler : TemplateSampler, optional
         An initialised `~wfss_tools.grism.samplers.TemplateSampler`
         subclass providing spectral templates for each spatial region.
-    sed_fit_result : SEDFitResult | None, optional
+    sed_fit_result : SEDFitResult, optional
         Optional Stage 2 output dataclass used to record SED fitting
         provenance in output FITS headers.
+    data_model : SpectralDataModel, optional
+        Explicit observational data backend (e.g. `GrizliBeamBackend` or a
+        custom IFU or slitless backend). If ``None`` (default), a
+        `GrizliBeamBackend` is constructed lazily from ``beam_path``.
     run_all : bool, optional
         If ``True`` (default), the fit will proceed automatically based on
         the setup described in the configuration file. If ``False``, the
@@ -105,23 +216,23 @@ class MultiRegionFit:
         binned_data_path: PathLike | None = None,
         template_sampler: TemplateSampler | None = None,
         sed_fit_result: SEDFitResult | None = None,
+        data_model: SpectralDataModel | None = None,
         run_all: bool = True,
-    ):
+    ) -> None:
+        """Initialise the multi-region fitting class."""
 
-        self.obj_id = obj_id
-        self.obj_z = obj_z
-        self.smm = None
-
+        self.obj_id = int(obj_id)
+        self.obj_z = float(obj_z)
         self.import_config(config)
 
-        self.beam_path = (
+        self.beam_path: Path | None = (
             Path(beam_path)
             if beam_path is not None
             else self.out_dir
             / "binned_data"
             / f"{self.field_name}_{self.obj_id:0>5}.beams.fits"
         )
-        self.binned_data_path = (
+        self.binned_data_path: Path | None = (
             Path(binned_data_path)
             if binned_data_path is not None
             else (
@@ -130,8 +241,21 @@ class MultiRegionFit:
                 else None
             )
         )
-        self.template_sampler = template_sampler
-        self.sed_fit_result = sed_fit_result
+
+        self.data_model: SpectralDataModel | None = data_model
+        self.template_sampler: TemplateSampler | None = template_sampler
+        self.sed_fit_result: SEDFitResult | None = sed_fit_result
+
+        # Internal fallback buffer (used only if backend lacks `build_weighted_csc`)
+        self._stacked_A: NDArray[np.floating] | None = None
+        self._memmap_path: Path | None = None
+        self._A_nuis: NDArray[np.floating] | None = None
+        self._backend_prepared: bool = False
+
+        # Best-fit evaluation caches (prevents redundant post-fit dispersion)
+        self._cached_spec_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._cached_best_full_model: NDArray[np.floating] | None = None
+        self._cached_best_tmpl_model: NDArray[np.floating] | None = None
 
         if self.binned_data_path is not None:
             self.load_inputs()
@@ -139,45 +263,1112 @@ class MultiRegionFit:
         if run_all:
             self.run_all()
 
-    def _ensure_forward_model_ready(
+    # ---------------------------------------------------------------------
+    # Configuration & input loading
+    # ---------------------------------------------------------------------
+
+    def import_config(self, config: dict | PathLike) -> None:
+        """
+        Parse a configuration file and set class attributes accordingly.
+
+        Parameters
+        ----------
+        config : dict or PathLike
+            Either a dictionary, or the TOML-formatted configuration file
+            containing the parameters to use for the fit.
+        """
+
+        if isinstance(config, dict):
+            cfg = config
+        elif isinstance(config, (PathLike, str)):
+            import tomllib
+
+            with open(config, "rb") as f:
+                cfg = tomllib.load(f)
+        else:
+            raise TypeError("Cannot import config; expected dict or PathLike.")
+
+        self.root_dir = Path(cfg.get("files", {}).get("root_dir", "/"))
+        self.out_dir = self.root_dir / cfg.get("files", {}).get("out_dir", ".")
+        self.out_dir.mkdir(exist_ok=True, parents=True)
+
+        grism_cfg = cfg.get("grism", {})
+        self.field_name = grism_cfg["field_name"]
+
+        default_multib_kwargs = {
+            "min_mask": 0.0,
+            "min_sens": 0.0,
+            "mask_resid": False,
+            "verbose": False,
+            "fcontam": 0.2,
+            "group_name": self.field_name,
+        }
+        self.multibeam_kwargs = recursive_merge(
+            default_multib_kwargs, grism_cfg.get("multibeam_kwargs", {})
+        )
+
+        self.grism_fit_kwargs: dict[str, Any] = {
+            "fit_background": grism_cfg.get("fit_background", True),
+            "poly_order": grism_cfg.get("poly_order", 0),
+            "n_samples": grism_cfg.get("n_region_samples", 3),
+            "n_iters": grism_cfg.get("n_iters", 10),
+            "bad_pa_threshold": grism_cfg.get("bad_pa_threshold", 1.6),
+            "spec_wavs": grism_cfg.get("spec_wavs", None),
+            "veldisp": grism_cfg.get("veldisp", 50.0),
+            "out_dir": grism_cfg.get("out_dir", "multiregion"),
+            "temp_dir": grism_cfg.get("temp_dir", None),
+            "memmap": grism_cfg.get("memmap", False),
+            "cpu_count": grism_cfg.get("cpu_count", -1),
+            "nnls_threads": grism_cfg.get("nnls_threads", None),
+            "overwrite": grism_cfg.get("overwrite", False),
+            "use_lines": grism_cfg.get("use_lines", CLOUDY_LINE_MAP),
+            "save_lines": grism_cfg.get("save_lines", True),
+            "save_stacks": grism_cfg.get("save_stacks", True),
+            "pline": grism_cfg.get("pline", DEFAULT_PLINE),
+            "seed": grism_cfg.get("seed", 2744),
+            "nnls_method": grism_cfg.get("nnls_method", "adelie"),
+            "nnls_iters": grism_cfg.get("nnls_iters", 100),
+            "nnls_tol": grism_cfg.get("nnls_tol", 1e-4),
+            "gram_polish": grism_cfg.get("gram_polish", True),
+            "n_shifted": grism_cfg.get("n_shifted", 2),
+            "n_shifted_samples": grism_cfg.get("n_shifted_samples", 1),
+            "cache_spec": grism_cfg.get("cache_spec", False),
+            "checkpoint_interval": grism_cfg.get("checkpoint_interval", 1),
+        }
+
+    def _build_default_data_model(self) -> SpectralDataModel:
+        """
+        Construct a `GrizliBeamBackend` when no explicit backend is given.
+
+        For now, this is the default mode of operation, but this will be
+        revisited once the RomanWFI backend and disperser model are
+        implemented.
+
+        Returns
+        -------
+        SpectralDataModel
+            An initialised `GrizliBeamBackend` wrapping ``self.beam_path``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``self.beam_path`` is ``None`` or does not exist on disk.
+        """
+        from wfss_tools.grism.backends.grizli import GrizliBeamBackend
+
+        if self.beam_path is None or not self.beam_path.is_file():
+            raise FileNotFoundError(
+                f"Aligned beams file does not exist: {self.beam_path}"
+            )
+        return GrizliBeamBackend(
+            beams=self.beam_path,
+            multibeam_kwargs=self.multibeam_kwargs,
+            bad_pa_threshold=self.grism_fit_kwargs.get("bad_pa_threshold", 1.6),
+            pline=self.grism_fit_kwargs.get("pline", DEFAULT_PLINE),
+            beam_path=self.beam_path,
+        )
+
+    def load_inputs(
         self,
-        cpu_count: int = -1,
-        memmap: bool = False,
+        beam_path: PathLike | None = None,
+        binned_data_path: PathLike | None = None,
+        data_model: SpectralDataModel | None = None,
     ) -> None:
         """
-        Initialise shared memory and worker pool if not already active.
+        Load the aligned beams, binned photometry, and segmentation map.
+
+        Parameters
+        ----------
+        beam_path : PathLike, optional
+            Override ``self.beam_path``.
+        binned_data_path : PathLike, optional
+            Override ``self.binned_data_path``.
+        data_model : SpectralDataModel, optional
+            Override ``self.data_model`` instead of constructing a default
+            `GrizliBeamBackend` from ``beam_path``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If either ``beam_path`` or ``binned_data_path`` does not exist.
+        ValueError
+            If ``binned_data_path`` has not been set.
+        """
+        if beam_path is not None:
+            self.beam_path = Path(beam_path)
+        if binned_data_path is not None:
+            self.binned_data_path = Path(binned_data_path)
+        if data_model is not None:
+            self.data_model = data_model
+
+        if self.binned_data_path is None:
+            raise ValueError(
+                "`binned_data_path` must be supplied to load Stage 1 inputs."
+            )
+        if not self.binned_data_path.is_file():
+            raise FileNotFoundError(
+                f"Binned photometry file does not exist: {self.binned_data_path}"
+            )
+
+        if self.data_model is None:
+            self.data_model = self._build_default_data_model()
+
+        self.ra = self.data_model.ra
+        self.dec = self.data_model.dec
+
+        self.regions_phot_cat = Table.read(self.binned_data_path, "PHOT_CAT")
+        self.n_regions = len(self.regions_phot_cat)
+
+        with fits.open(self.binned_data_path) as hdul:
+            self.regions_seg_map = hdul["SEG_MAP"].data.copy()
+            self.regions_seg_hdr = hdul["SEG_MAP"].header.copy()
+            self.regions_seg_wcs = WCS(self.regions_seg_hdr)
+
+        self.regions_seg_ids = np.asarray(self.regions_phot_cat["bin_id"], dtype=int)
+        self._backend_prepared = False
+
+    def _sed_header_items(self) -> dict[str, Any]:
+        """
+        Collect provenance header entries for downstream FITS products.
+
+        Returns
+        -------
+        dict
+            A dictionary mapping FITS header keywords to
+            ``(value, comment)`` tuples, recording the binned photometric
+            catalogue and 2D SED fit metadata.
+        """
+
+        items: dict[str, Any] = {}
+        if self.binned_data_path is not None:
+            items["MRBPPCAT"] = (
+                str(self.binned_data_path),
+                "The binned photometric catalogue and segmentation map.",
+            )
+        if self.sed_fit_result is not None:
+            items.update(self.sed_fit_result.metadata)
+        return items
+
+    def _fit_summary_meta(self) -> dict[str, Any]:
+        """
+        Assemble a summary of the fit statistics.
+
+        This can be forwarded to backend product writers, to record
+        metadata relating to the fit itself.
+
+        Returns
+        -------
+        dict
+            A cictionary containing ``obj_id``, ``obj_z``, ``chi2``,
+            ``dof``, ``unique_temp``, and ``chi2nu``.
+        """
+        return {
+            "obj_id": self.obj_id,
+            "obj_z": self.obj_z,
+            "chi2": self.best_chi2,
+            "dof": self.data_model.dof,
+            "unique_temp": self.best_unique_temp,
+            "chi2nu": self.chi2nu,
+        }
+
+    # ---------------------------------------------------------------------
+    # Internal buffer, backend preparation, and sparse projection helpers
+    # ---------------------------------------------------------------------
+
+    @property
+    def _n_spec_per_region(self) -> int:
+        return int(self.n_samples + (self.n_shifted * self.n_shifted_samples))
+
+    @property
+    def _supports_sparse_csc(self) -> bool:
+        return hasattr(self.data_model, "build_weighted_csc")
+
+    def _allocate_dense_buffer(
+        self,
+        n_rows: int,
+        n_cols: int,
+        memmap: bool = False,
+    ) -> NDArray[np.floating]:
+        """
+        Allocate the dense forward-model design matrix in RAM or on disk.
+
+        This is used only when the active `SpectralDataModel` backend does
+        not support direct sparse CSC assembly (the recommended mode in
+        all cases so far).
+
+        Parameters
+        ----------
+        n_rows : int
+            The total number of nuisance plus template rows.
+        n_cols : int
+            The number of active (unmasked) data pixels.
+        memmap : bool, optional
+            If ``True``, the array will be backed by a temporary
+            `numpy.memmap` file on disk, rather than being held in RAM.
+            By default ``False``, as this incurs a heavy performance
+            penalty, and should only be used when compute and time are
+            vastly more abundant than system memory.
+
+        Returns
+        -------
+        stacked_A : ndarray of float, shape (n_rows, n_cols)
+            A zero-initialised dense design matrix buffer.
+
+        Raises
+        ------
+        MemoryError
+            If ``memmap`` is ``False`` and the required allocation exceeds
+            available system memory.
+        """
+        shape = (n_rows, n_cols)
+        if (
+            self._stacked_A is not None
+            and self._stacked_A.shape == shape
+            and isinstance(self._stacked_A, np.memmap) == memmap
+        ):
+            return self._stacked_A
+
+        if memmap:
+            temp_dir = getattr(self, "temp_dir", Path.cwd())
+            temp_dir.mkdir(exist_ok=True, parents=True)
+            self._memmap_path = (
+                temp_dir / f"memmap_stacked_A_{self.obj_id}_{os.getpid()}.dat"
+            )
+            self._stacked_A = np.memmap(
+                self._memmap_path,
+                dtype=float_dtype,
+                mode="w+",
+                shape=shape,
+            )
+        else:
+            import psutil
+
+            total_req = int(np.prod(shape)) * np.dtype(float_dtype).itemsize
+            if total_req > psutil.virtual_memory().available:
+                raise MemoryError(
+                    "The required design matrix exceeds available RAM. "
+                    "Pass `memmap=True` or reduce the number of samples/regions."
+                )
+            self._stacked_A = np.zeros(shape, dtype=float_dtype)
+
+        return self._stacked_A
+
+    def _ensure_backend_prepared(
+        self,
+        run_qc: bool = False,
+        memmap: bool = False,
+        bad_pa_threshold: float | None = None,
+    ) -> None:
+        """
+        Prepare the backend nuisance basis, trace operators, and buffers.
+
+        Parameters
+        ----------
+        run_qc : bool, optional
+            Whether to run backend quality-control checks (e.g. bad-PA
+            rejection), by default ``False``.
+        memmap : bool, optional
+            Whether to use a memory-mapped file if a dense fallback buffer
+            is allocated, by default ``False``.
+        bad_pa_threshold : float, optional
+            The threshold passed to the backend's bad-PA check when
+            ``run_qc`` is ``True``, by default ``None``.
+        """
+        if self.data_model is None:
+            raise RuntimeError("`data_model` is not initialised.")
+
+        if not self._backend_prepared:
+            A_nuis, n_bg_rows = self.data_model.prepare_fit(
+                spec_wavs=self.spec_wavs,
+                seg_map=self.regions_seg_map,
+                seg_wcs=self.regions_seg_wcs,
+                seg_ids=self.regions_seg_ids,
+                fit_background=self.fit_bg,
+                poly_order=self.poly_order,
+                run_qc=run_qc,
+                bad_pa_threshold=bad_pa_threshold,
+            )
+            self._A_nuis = A_nuis
+            self.temp_offset = int(A_nuis.shape[0])
+            self.n_bg_rows = int(n_bg_rows)
+            self._backend_prepared = True
+
+        # Only allocate dense `stacked_A` when the backend lacks CSC support
+        if not self._supports_sparse_csc:
+            n_rows = self.temp_offset + self.n_regions * self._n_spec_per_region
+            stacked_A = self._allocate_dense_buffer(
+                n_rows=n_rows,
+                n_cols=self.data_model.n_active,
+                memmap=memmap,
+            )
+            stacked_A[: self.temp_offset] = self._A_nuis
+
+    def _get_spectra_for_seeds(
+        self,
+        model_seeds: NDArray[np.integer],
+        id_shifts: NDArray[np.integer],
+    ) -> NDArray[np.floating]:
+        """
+        Get the 3D template spectra for a given set of sample seeds.
+
+        These spectra are either generated, or reused from the cache if one
+        is available.
+
+        Parameters
+        ----------
+        model_seeds : ndarray of int, shape (n_samples,)
+            The sample indices within each region's posterior to evaluate.
+        id_shifts : ndarray of int, shape (n_shifted,)
+            The region index offsets used to draw additional cross-region
+            posterior samples.
+
+        Returns
+        -------
+        spectra : ndarray of float, shape (n_regions, n_spec_per_region, n_wavs)
+            The reshaped 3D template spectra on ``self.spec_wavs``.
+        """
+        key = (
+            tuple(int(s) for s in np.atleast_1d(model_seeds)),
+            tuple(int(s) for s in np.atleast_1d(id_shifts)),
+        )
+        if (
+            self._cached_spec_key != key
+            or getattr(self.template_sampler, "model_spectra", None) is None
+        ):
+            self.template_sampler.gen_all_spectra_from_seeds(
+                model_seeds=model_seeds,
+                extra_region_idxs=id_shifts,
+                n_extra_samples=self.n_shifted_samples,
+            )
+            self._cached_spec_key = key
+
+        return np.asarray(
+            self.template_sampler.model_spectra, dtype=float_dtype
+        ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
+
+    def _evaluate_model_from_spectra(
+        self,
+        spectra: NDArray[np.floating],
+        coeffs: NDArray[np.floating],
+        cpu_count: int = 1,
+        memmap: bool = False,
+        include_nuisance: bool = True,
+    ) -> NDArray[np.floating]:
+        """
+        Evaluate ``A @ coeffs`` in unweighted space for non-zero templates.
+
+        When used with a sparse-capable backend, only templates with
+        non-zero coefficients are dispersed.
+
+        Parameters
+        ----------
+        spectra : ndarray of float, shape (n_regions, n_spec_per_region, n_wavs)
+            The 3D array of template spectra per spatial region.
+        coeffs : ndarray of float, shape (n_total_cols,)
+            The full coefficient vector including leading nuisance terms.
+        cpu_count : int, optional
+            The number of worker threads for forward modelling, by default
+            ``1``.
+        memmap : bool, optional
+            Whether to use a memory-mapped fallback buffer, by default
+            ``False``.
+        include_nuisance : bool, optional
+            If ``True`` (default), include background and polynomial
+            nuisance components in the evaluated model.
+
+        Returns
+        -------
+        model : ndarray of float, shape (n_active,)
+            The evaluated 1D model vector across active data pixels.
+        """
+        self._ensure_backend_prepared(run_qc=False, memmap=memmap)
+
+        if self._supports_sparse_csc:
+            tmpl_coeffs = coeffs[self.temp_offset :]
+            nz_tmpl = (tmpl_coeffs != 0.0).reshape(
+                self.n_regions, self._n_spec_per_region
+            )
+            X_sub, _, ok_sub = self.data_model.build_weighted_csc(
+                spectra,
+                keep_mask=nz_tmpl,
+                cpu_count=cpu_count,
+                weight_by_sivar=False,
+                normalise_cols=False,
+                include_nuisance=include_nuisance,
+            )
+            active_coeffs = coeffs[ok_sub] if include_nuisance else tmpl_coeffs[ok_sub]
+            return np.asarray(X_sub @ active_coeffs, dtype=float_dtype)
+
+        stacked_A = self._stacked_A
+        self.data_model.forward_model(
+            spectra,
+            out=stacked_A[self.temp_offset :],
+            cpu_count=cpu_count,
+        )
+        if include_nuisance:
+            return np.dot(coeffs, stacked_A)
+        return np.dot(coeffs[self.temp_offset :], stacked_A[self.temp_offset :])
+
+    def _evaluate_best_fit_models(
+        self,
+        cpu_count: int = 1,
+        memmap: bool = False,
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
+        """
+        Evaluate and cache the best-fit full and template-only 1D models.
 
         Parameters
         ----------
         cpu_count : int, optional
-            Number of worker processes to spawn, by default ``-1``.
+            The number of worker threads for forward modelling, by default
+            ``1``.
         memmap : bool, optional
-            Whether to back ``stacked_A`` with a memory-mapped file on disk,
-            by default ``False``.
+            Whether to use a memory-mapped fallback buffer, by default
+            ``False``.
+
+        Returns
+        -------
+        full_model : ndarray of float, shape (n_active,)
+            The best-fit model, including background and polynomial
+            nuisance terms.
+        tmpl_model : ndarray of float, shape (n_active,)
+            The best-fit model from the spatial region templates alone.
         """
-        if cpu_count < 0:
-            cpu_count = multiprocessing.cpu_count()
+        if (
+            self._cached_best_full_model is not None
+            and self._cached_best_tmpl_model is not None
+        ):
+            return self._cached_best_full_model, self._cached_best_tmpl_model
 
-        n_spec_per_region = self.n_samples + (self.n_shifted * self.n_shifted_samples)
+        spectra = self._get_spectra_for_seeds(
+            self.best_model_seeds, self.best_id_shifts
+        )
+        tmpl_model = self._evaluate_model_from_spectra(
+            spectra,
+            self.out_coeffs,
+            cpu_count=cpu_count,
+            memmap=memmap,
+            include_nuisance=False,
+        )
+        if self.temp_offset > 0:
+            nuis_model = np.dot(self.out_coeffs[: self.temp_offset], self._A_nuis)
+            full_model = tmpl_model + nuis_model
+        else:
+            full_model = tmpl_model.copy()
 
-        if not hasattr(self, "stacked_A") or not hasattr(self, "model_spectra_arr"):
-            self.initialise_shared_memory(n_spec_per_region, memmap=memmap)
+        self._cached_best_full_model = full_model
+        self._cached_best_tmpl_model = tmpl_model
+        return full_model, tmpl_model
 
-        if not hasattr(self, "_process_pool"):
-            self.initialise_process_pool(cpu_count)
+    # ---------------------------------------------------------------------
+    # Core fitting loop
+    # ---------------------------------------------------------------------
 
-    def _reproject_region_seg_maps(self) -> None:
-        """Reproject the 2D region segmentation map onto each beam direct WCS."""
-        for ib, beam in enumerate(self.MB.beams):
-            repr_seg_map = reproject_interp(
-                (self.regions_seg_map, self.regions_seg_wcs),
-                beam.direct.wcs,
-                beam.beam.sh,
-                return_footprint=False,
-                order=0,
+    def run_all(self) -> Path:
+        """
+        Run the multi-region grism fit based on the current configuration.
+
+        Returns
+        -------
+        Path
+            The path to the self-contained HDF5 fit output, written by
+            `save_fit`.
+        """
+        if self.data_model is None or not hasattr(self, "regions_seg_ids"):
+            self.load_inputs()
+        return self.fit_at_z(self.obj_z, **self.grism_fit_kwargs)
+
+    def fit_at_z(
+        self,
+        z: float = 0.0,
+        template_sampler: TemplateSampler | None = None,
+        fit_background: bool = True,
+        poly_order: int = 0,
+        n_samples: int = 3,
+        n_iters: int = 10,
+        bad_pa_threshold: float | None = 1.6,
+        spec_wavs: ArrayLike | None = None,
+        veldisp: float = 50.0,
+        out_dir: PathLike | None = None,
+        temp_dir: PathLike | None = None,
+        memmap: bool = False,
+        cpu_count: int = -1,
+        nnls_threads: int | None = None,
+        overwrite: bool = False,
+        use_lines: ArrayLike = CLOUDY_LINE_MAP,
+        save_lines: bool = True,
+        save_stacks: bool = True,
+        pline: dict[str, Any] = DEFAULT_PLINE,
+        seed: int = 2744,
+        nnls_method: str = "adelie",
+        nnls_iters: int | ArrayLike = 100,
+        nnls_tol: float | ArrayLike = 1e-4,
+        gram_polish: bool = True,
+        n_shifted: int = 2,
+        n_shifted_samples: int = 1,
+        cache_spec: bool = False,
+        checkpoint_interval: int = 1,
+        **extra_kwargs: Any,
+    ) -> Path:
+        """
+        Fit the object at a specified redshift.
+
+        Parameters
+        ----------
+        z : float, optional
+            The redshift at which the object will be fitted, by default
+            ``0.0``.
+        template_sampler : TemplateSampler, optional
+            An initialised `~wfss_tools.grism.samplers.TemplateSampler`
+            providing spectral templates for each spatial region. If
+            ``None`` (default), uses ``self.template_sampler``.
+        fit_background : bool, optional
+            Fit a constant background level, by default ``True``.
+        poly_order : int, optional
+            Fit a polynomial function to the spectrum, with a default order
+            of ``0``.
+        n_samples : int, optional
+            The number of samples to draw from the joint posterior
+            distributions in each region, by default ``3``.
+        n_iters : int, optional
+            The number of iterations to perform when fitting, by default
+            ``10``.
+        bad_pa_threshold : float, optional
+            The threshold for identifying bad PAs before fitting. By
+            default ``1.6``; if ``None``, all beams will be used.
+        spec_wavs : array_like of float, shape (n_wavs,), optional
+            The wavelength sampling to use when generating the template
+            spectra from the posterior distributions. The default value
+            of ``None`` sets this to ``self.template_sampler.spec_wavs`` or
+            the :math:`1.0 - 2.3\\,\\mu\\mathrm{m}` range in
+            :math:`22.5\\,\\text{\\AA}` steps.
+        veldisp : float, optional
+            The velocity dispersion of the template spectra in km/s, by
+            default ``50.0``.
+        out_dir : PathLike, optional
+            Where the output files will be written. If ``None`` (default),
+            files will be written to ``self.out_dir / "multiregion"``.
+        temp_dir : PathLike, optional
+            The temporary directory to use for memmapped files (if
+            ``memmap=True``). If ``None`` (default), the current working
+            directory will be used.
+        memmap : bool, optional
+            Whether to use a memmap to store the dense design matrix on
+            disk. By default ``False``.
+        cpu_count : int, optional
+            The number of worker threads to use for forward modelling, by
+            default ``-1`` (all available cores).
+        nnls_threads : int, optional
+            The number of OpenMP threads passed to the NNLS solver. If
+            ``None`` (default), capped at ``min(cpu_count, 8)``.
+        overwrite : bool, optional
+            If ``True``, overwrite any existing fit. By default ``False``,
+            which resumes from or loads an existing iteration table.
+        use_lines : array_like of dict, optional
+            A sequence of emission-line dictionaries for which 2D maps will
+            be generated based on the multi-region fit. Each item should
+            contain ``"cloudy"``, ``"grizli"``, and ``"wave"`` keys.
+            Defaults to ``CLOUDY_LINE_MAP``.
+        save_lines : bool, optional
+            Save the drizzled emission line maps, matching the `grizli`
+            output format. By default ``True``.
+        save_stacks : bool, optional
+            Save the stacked beams, full models, and continuum models. The
+            output format differs from `grizli` in that these stacks are not
+            drizzled to account for subpixel shifts, nor are they
+            rectified. By default ``True``.
+            TODO: implement the rectification in the grizli backend.
+        pline : dict, optional
+            Parameters for generating the drizzled emission line maps.
+            Defaults to `~wfss_tools.grism.DEFAULT_PLINE`.
+        seed : int, optional
+            The base seed for random sampling, by default ``2744``.
+        nnls_method : {"adelie", "scipy"}, optional
+            The solver used for finding the best-fit non-negative template
+            coefficients, by default ``"adelie"``.
+        nnls_iters : int or array_like of int, optional
+            The maximum number of iterations for the NNLS solver. If two
+            values are passed, a two-stage fit is run, refitting the best
+            initial draw with ``nnls_iters[-1]`` iterations. By default
+            ``100``.
+        nnls_tol : float or array_like of float, optional
+            The desired convergence tolerance for the NNLS solver. As with
+            ``nnls_iters``, a second value refines the best-fit draw on the
+            final stage. By default ``1e-4``.
+        gram_polish : bool, optional
+            If ``True`` (default), refine the sparse BVLS solution on the
+            final stage via active-set Gram-matrix coordinate descent.
+        n_shifted : int, optional
+            The number of additional spatial regions from which to draw
+            extra posterior samples, in order to reduce SED template
+            mismatch. By default ``2``.
+        n_shifted_samples : int, optional
+            The number of samples drawn from each additional region
+            (yielding ``n_samples + n_shifted * n_shifted_samples``
+            templates per region). By default ``1``.
+        cache_spec : bool, optional
+            Retained for configuration compatibility; template spectra are
+            cached lazily on first use by the sampler. By default
+            ``False``.
+        checkpoint_interval : int, optional
+            Write progress to ``self.output_table_path`` every
+            ``checkpoint_interval`` iterations, by default ``1``.
+        **extra_kwargs : dict
+            Any additional keyword arguments accepted for configuration
+            compatibility.
+
+        Returns
+        -------
+        Path
+            The path to the self-contained HDF5 fit output, written by
+            `save_fit`.
+        """
+
+        if self.data_model is None or not hasattr(self, "regions_seg_ids"):
+            self.load_inputs()
+
+        if template_sampler is not None:
+            self.template_sampler = template_sampler
+        if self.template_sampler is None:
+            raise ValueError(
+                "`template_sampler` must be supplied to `MultiRegionFit` or `fit_at_z()`."
             )
-            repr_seg_map[~np.isfinite(repr_seg_map)] = 0
-            self.MB.beams[ib].regions_seg_map = repr_seg_map
+
+        self.obj_z = float(z)
+        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        eff_nnls_threads = (
+            min(eff_cpu_count, 8)
+            if nnls_threads is None
+            else _resolve_cpu_count(nnls_threads)
+        )
+
+        nnls_iters_arr = np.atleast_1d(nnls_iters).astype(int)
+        nnls_tol_arr = np.atleast_1d(nnls_tol).astype(float)
+        two_stage = (len(nnls_iters_arr) > 1) or (len(nnls_tol_arr) > 1)
+
+        if spec_wavs is None:
+            spec_wavs = getattr(
+                self.template_sampler,
+                "spec_wavs",
+                np.arange(10000.0, 23000.0, 22.5),
+            )
+        self.spec_wavs = np.asarray(spec_wavs, dtype=np.float64)
+        self.seed = int(seed)
+        self.fit_bg = bool(fit_background)
+        self.poly_order = int(poly_order)
+        self.n_samples = int(n_samples)
+        self.n_shifted = int(n_shifted)
+        self.n_shifted_samples = int(n_shifted_samples)
+        self.veldisp = float(veldisp)
+        self.pline = dict(pline)
+
+        self.temp_dir = Path(temp_dir) if temp_dir is not None else Path.cwd()
+        if memmap:
+            self.temp_dir.mkdir(exist_ok=True, parents=True)
+
+        multireg_out_dir = (
+            self.out_dir / "multiregion"
+            if not out_dir
+            else self.out_dir / Path(out_dir)
+        )
+        multireg_out_dir.mkdir(exist_ok=True, parents=True)
+        self.multireg_out_dir = multireg_out_dir
+
+        self._backend_prepared = False
+        self._cached_spec_key = None
+        self._cached_best_full_model = None
+        self._cached_best_tmpl_model = None
+        self._ensure_backend_prepared(
+            run_qc=True,
+            memmap=memmap,
+            bad_pa_threshold=bad_pa_threshold,
+        )
+
+        # Allow for background fitting by including an offset
+        pedestal = 0.04 if self.fit_bg else 0.0
+        self.pedestal = pedestal
+
+        sci = self.data_model.sci
+        ivar = self.data_model.ivar
+        sivar = self.data_model.sivar
+        weight = self.data_model.weight
+
+        sci_weighted = (sci * sivar).astype(float_dtype, copy=False)
+        y = ((sci + pedestal) * sivar).astype(float_dtype)
+        y_norm = float(np.linalg.norm(y.astype(np.float64)))
+        y_scaled = (y / y_norm).astype(float_dtype, copy=False) if y_norm > 0.0 else y
+
+        total_cols = self.temp_offset + self.n_regions * self._n_spec_per_region
+
+        # TODO: make the output name a parameter?
+        self.output_table_path = multireg_out_dir / (
+            f"{self.obj_id}_{len(np.unique(self.regions_phot_cat['bin_id']))}"
+            f"bins_{n_iters}iters_{n_samples}samples_z_{self.obj_z}_sig_{veldisp}.ecsv"
+        )
+
+        # These column names should be fixed for all objects
+        init_col_names = [
+            "iteration",
+            "chi2",
+            "max_nnls_iters",
+            "solve_nnls_iters",
+            "nnls_tol",
+            "model_seeds",
+            "id_shifts",
+            "n_shifted_samples",
+            "fitting_time",
+            "total_time",
+            "unique_temp",
+        ]
+        total_iters = int(n_iters) + int(two_stage)
+
+        output_table: Table | None = None
+        if not overwrite and self.output_table_path.is_file():
+            try:
+                output_table = Table.read(self.output_table_path, format="ascii.ecsv")
+            except Exception:
+                output_table = None
+
+        if output_table is None:
+            output_table = Table(
+                [
+                    np.zeros(total_iters, dtype=int),
+                    np.full(total_iters, np.nan, dtype=float),
+                    np.zeros(total_iters, dtype=int),
+                    np.zeros(total_iters, dtype=int),
+                    np.zeros(total_iters, dtype=float),
+                    np.zeros((total_iters, self.n_samples), dtype=int),
+                    np.zeros((total_iters, max(self.n_shifted, 1)), dtype=int),
+                    np.zeros(total_iters, dtype=int),
+                    np.zeros(total_iters, dtype=float),
+                    np.zeros(total_iters, dtype=float),
+                    np.zeros(total_iters, dtype=int),
+                    *np.zeros((self.temp_offset, total_iters), dtype=float),
+                    *np.zeros(
+                        (self.n_regions, total_iters, self._n_spec_per_region),
+                        dtype=float,
+                    ),
+                ],
+                names=init_col_names
+                + [f"base_coeffs_{b}" for b in range(self.temp_offset)]
+                + [f"bin_{p}" for p in self.regions_phot_cat["bin_id"]],
+            )
+
+        if "RNGSEED" in output_table.meta:
+            prev_seed = output_table.meta["RNGSEED"]
+            self.seed = int(
+                prev_seed[0] if isinstance(prev_seed, (list, tuple)) else prev_seed
+            )
+        output_table.meta["RNGSEED"] = (self.seed, "Random seed")
+        output_table.meta["ID"] = (self.obj_id, "Object ID")
+        output_table.meta["RA"] = (self.ra, "Right Ascension")
+        output_table.meta["DEC"] = (self.dec, "Declination")
+        output_table.meta["Z"] = (self.obj_z, "Best-fit redshift")
+        output_table.meta["DOF"] = (self.data_model.dof, "Degrees of freedom")
+
+        finite_mask = np.isfinite(output_table["chi2"])
+        n_prev_iters = int(
+            np.max((output_table["iteration"] + 1)[finite_mask], initial=0)
+        )
+
+        if n_prev_iters < total_iters:
+            output_table.write(
+                self.output_table_path, overwrite=True, format="ascii.ecsv"
+            )
+            iterations = np.arange(n_prev_iters, total_iters)
+
+            # Pass `verbose` parameter as 0, 1, 2:
+            # 0 : No info printed anywhere
+            # 1 : tqdm progress bars
+            # 2 : all info printed
+            # Look into using logging module as well
+
+            for iteration in iterations:
+                if np.any(np.isfinite(output_table["chi2"])):
+                    curr_min_idx = int(np.nanargmin(output_table["chi2"]))
+                    curr_line = (
+                        f"Minimum chi2: {output_table['chi2'][curr_min_idx]:.3f}"
+                        f"\t\t(Iteration {curr_min_idx})"
+                    )
+                else:
+                    curr_line = "Minimum chi2: ---"
+                log_with_offset("", curr_line=curr_line)
+
+                # On the final iteration, reuse the samples from the current
+                # best-fit solution
+                is_final_stage = two_stage and (iteration == iterations[-1])
+                if is_final_stage:
+                    best_so_far = int(np.nanargmin(output_table["chi2"]))
+                    model_seeds = np.asarray(
+                        output_table["model_seeds"][best_so_far], dtype=int
+                    )
+                    id_shifts = (
+                        np.asarray(output_table["id_shifts"][best_so_far], dtype=int)[
+                            : self.n_shifted
+                        ]
+                        if self.n_shifted > 0
+                        else np.empty(0, dtype=int)
+                    )
+                else:
+                    model_seeds, id_shifts = (
+                        self.template_sampler.gen_model_seeds_from_iter(
+                            int(iteration), self.n_samples, self.n_shifted
+                        )
+                    )
+
+                log_with_offset(
+                    f"Iteration {iteration}, {model_seeds=}, {id_shifts=}",
+                    curr_line=curr_line,
+                )
+                t0 = time()
+
+                log_with_offset("Generating models...", curr_line=curr_line)
+                model_spectra = self._get_spectra_for_seeds(model_seeds, id_shifts)
+                t0p5 = time()
+                log_with_offset(
+                    LINE_UP + f"Generating models...    DONE in {t0p5 - t0:.3f}s",
+                    curr_line=curr_line,
+                )
+
+                log_with_offset("Forward modelling...", curr_line=curr_line)
+                keep_mask = deduplicate_region_spectra(
+                    model_spectra,
+                    template_ids=getattr(self.template_sampler, "last_model_ids", None),
+                )
+
+                if self._supports_sparse_csc:
+                    X_design, col_norms, ok_temp = self.data_model.build_weighted_csc(
+                        model_spectra,
+                        keep_mask=keep_mask,
+                        cpu_count=eff_cpu_count,
+                        weight_by_sivar=True,
+                        normalise_cols=True,
+                        include_nuisance=True,
+                    )
+                else:
+                    stacked_A = self._stacked_A
+                    self.data_model.forward_model(
+                        model_spectra,
+                        out=stacked_A[self.temp_offset :],
+                        cpu_count=eff_cpu_count,
+                    )
+                    if memmap:
+                        stacked_A.flush()
+
+                    ok_temp = np.ones(total_cols, dtype=bool)
+                    ok_temp[self.temp_offset :] = keep_mask.ravel()
+
+                    stacked_A_ok = stacked_A[ok_temp]
+                    stacked_A_ok *= sivar[np.newaxis, :]
+                    col_norms = np.linalg.norm(
+                        stacked_A_ok.astype(np.float64, copy=False), axis=1
+                    )
+                    valid_norm = col_norms > 0.0
+                    if not np.all(valid_norm):
+                        ok_indices = np.flatnonzero(ok_temp)
+                        ok_temp[ok_indices[~valid_norm]] = False
+                        stacked_A_ok = stacked_A_ok[valid_norm]
+                        col_norms = col_norms[valid_norm]
+
+                    stacked_A_ok /= col_norms[:, np.newaxis].astype(float_dtype)
+                    X_design = stacked_A_ok.T  # Zero-copy F-contiguous
+
+                t1 = time()
+                log_with_offset(
+                    LINE_UP + f"Forward modelling...    DONE in {t1 - t0p5:.3f}s",
+                    curr_line=curr_line,
+                )
+
+                # Change the max iters and tolerance for the final iteration
+                if is_final_stage:
+                    log_with_offset("Final iteration", curr_line=curr_line)
+                    _nnls_i = int(nnls_iters_arr[-1])
+                    _nnls_t = float(nnls_tol_arr[-1])
+                else:
+                    _nnls_i = int(nnls_iters_arr[0])
+                    _nnls_t = float(nnls_tol_arr[0])
+
+                log_with_offset("NNLS fitting...         ", curr_line=curr_line)
+                coeffs_scaled, solve_iters = _solve_nnls(
+                    X_design,
+                    y_scaled,
+                    method=nnls_method,
+                    max_iters=_nnls_i,
+                    tol=_nnls_t,
+                    nnls_threads=eff_nnls_threads,
+                    gram_polish=gram_polish and (is_final_stage or not two_stage),
+                )
+                t2 = time()
+                log_with_offset(
+                    LINE_UP + f"NNLS fitting...         DONE in {t2 - t1:.3f}s",
+                    curr_line=curr_line,
+                )
+
+                out_coeffs = np.zeros(total_cols, dtype=float_dtype)
+                if len(col_norms) > 0:
+                    scale_back = (
+                        (y_norm / col_norms) if y_norm > 0.0 else (1.0 / col_norms)
+                    )
+                    out_coeffs[ok_temp] = (coeffs_scaled * scale_back).astype(
+                        float_dtype
+                    )
+                if self.fit_bg and self.n_bg_rows > 0:
+                    out_coeffs[: self.n_bg_rows] -= pedestal
+
+                if self._supports_sparse_csc:
+                    weighted_model = X_design @ (
+                        out_coeffs[ok_temp].astype(np.float64) * col_norms
+                    ).astype(float_dtype)
+                    chi2 = float(
+                        np.nansum(weight * (sci_weighted - weighted_model) ** 2)
+                    )
+                else:
+                    stacked_modelf = np.dot(out_coeffs, self._stacked_A)
+                    chi2 = float(np.nansum(weight * (sci - stacked_modelf) ** 2 * ivar))
+
+                stored_shifts = (
+                    id_shifts if self.n_shifted > 0 else np.zeros(1, dtype=int)
+                )
+                output_table[iteration] = [
+                    int(iteration),
+                    chi2,
+                    _nnls_i,
+                    solve_iters,
+                    _nnls_t,
+                    model_seeds,
+                    stored_shifts,
+                    self.n_shifted_samples,
+                    t2 - t1,
+                    time() - t0,
+                    int(ok_temp.sum()),
+                    *out_coeffs[: self.temp_offset],
+                    *out_coeffs[self.temp_offset :].reshape(self.n_regions, -1),
+                ]
+
+                if (
+                    checkpoint_interval <= 1
+                    or (iteration - iterations[0] + 1) % checkpoint_interval == 0
+                    or iteration == iterations[-1]
+                ):
+                    output_table.write(
+                        self.output_table_path, overwrite=True, format="ascii.ecsv"
+                    )
+
+                log_with_offset(
+                    f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
+                )
+
+        # Safely extract best-fit solution
+        best_iter = int(np.nanargmin(output_table["chi2"]))
+        out_coeffs = np.asarray(
+            [
+                val
+                for col in output_table[best_iter][len(init_col_names) :]
+                for val in np.atleast_1d(col)
+            ],
+            dtype=float_dtype,
+        ).ravel()
+
+        # Repopulate the background parameters for MultiBeam
+        self.data_model.apply_nuisance_coeffs(out_coeffs[: self.temp_offset])
+
+        self.best_model_seeds = np.asarray(
+            output_table["model_seeds"][best_iter], dtype=int
+        )
+        self.best_id_shifts = (
+            np.asarray(output_table["id_shifts"][best_iter], dtype=int)[
+                : self.n_shifted
+            ]
+            if self.n_shifted > 0
+            else np.empty(0, dtype=int)
+        )
+
+        # Compute covariance only over the sparse active support (out_coeffs != 0)
+        print("Calculating covariance array...")
+        best_spectra = self._get_spectra_for_seeds(
+            self.best_model_seeds, self.best_id_shifts
+        )
+        nz_tmpl_best = (out_coeffs[self.temp_offset :] != 0.0).reshape(
+            self.n_regions, self._n_spec_per_region
+        )
+
+        if self._supports_sparse_csc:
+            X_cov, _, ok_cov = self.data_model.build_weighted_csc(
+                best_spectra,
+                keep_mask=nz_tmpl_best,
+                cpu_count=eff_cpu_count,
+                weight_by_sivar=True,
+                normalise_cols=False,
+                include_nuisance=True,
+            )
+            # Restrict nuisance columns to those with non-zero coefficients
+            nz_nuis = out_coeffs[: self.temp_offset] != 0.0
+            if not np.all(nz_nuis):
+                keep_cov_cols = np.concatenate(
+                    [nz_nuis, np.ones(X_cov.shape[1] - self.temp_offset, dtype=bool)]
+                )
+                X_cov = X_cov[:, keep_cov_cols]
+                ok_cov[: self.temp_offset] &= nz_nuis
+
+            gram_cov = (X_cov.T @ X_cov).toarray().astype(np.float64, copy=False)
+        else:
+            stacked_A = self._stacked_A
+            self.data_model.forward_model(
+                best_spectra,
+                out=stacked_A[self.temp_offset :],
+                cpu_count=eff_cpu_count,
+            )
+            ok_cov = (np.sum(np.abs(stacked_A), axis=1) > 0.0) & (out_coeffs != 0.0)
+            stacked_Ax = np.ascontiguousarray(stacked_A[ok_cov].T)
+            np.multiply(stacked_Ax, sivar[:, np.newaxis], out=stacked_Ax)
+            gram_cov = stacked_Ax.T @ stacked_Ax
+
+        try:
+            covar = _safe_invert(gram_cov)
+            covard = np.sqrt(np.maximum(np.diag(covar), 0.0))
+        except Exception:
+            covard = np.zeros(int(ok_cov.sum()), dtype=float_dtype)
+
+        coeffs_errs = np.zeros_like(out_coeffs)
+        coeffs_errs[ok_cov] = covard.astype(float_dtype)
+
+        best_chi2 = float(output_table["chi2"][best_iter])
+        best_unique_temp = int(output_table["unique_temp"][best_iter])
+        eff_dof = max(self.data_model.dof - best_unique_temp, 1)
+
+        self.out_coeffs = out_coeffs
+        self.coeffs_errs = coeffs_errs
+        self.best_iter = best_iter
+        self.best_chi2 = best_chi2
+        self.best_unique_temp = best_unique_temp
+        self.chi2nu = float(best_chi2 / eff_dof)
+
+        # Populate post-fit model cache so save_fit / stacks / line maps reuse it
+        self._evaluate_best_fit_models(cpu_count=eff_cpu_count, memmap=memmap)
+
+        fit_hdf5_path = self.save_fit()
+
+        if save_stacks:
+            self.gen_stacked_spectra(
+                out_dir=multireg_out_dir,
+                cpu_count=eff_cpu_count,
+                memmap=memmap,
+            )
+
+        if save_lines:
+            self.gen_line_maps(
+                use_lines=use_lines,
+                pline=pline,
+                out_dir=multireg_out_dir,
+                cpu_count=eff_cpu_count,
+                memmap=memmap,
+            )
+
+        return fit_hdf5_path
+
+    # ---------------------------------------------------------------------
+    # Self-contained HDF5 archiving and loading
+    # ---------------------------------------------------------------------
 
     def save_fit(
         self,
@@ -187,25 +1378,33 @@ class MultiRegionFit:
         """
         Save a self-contained HDF5 archive of the multi-region fit.
 
-        The saved file embeds the aligned `MultiBeam` cutouts, region
-        segmentation map, photometric catalogue, best-fit NNLS coefficients,
-        and serialized `TemplateSampler` state so that stacked models and
-        drizzled emission-line maps can be regenerated on any pixel scale
-        without requiring the original input files.
+        The saved file embeds the observational `SpectralDataModel`
+        backend, the region segmentation map, the photometric catalogue,
+        the best-fit NNLS coefficients, and a serialised `TemplateSampler`
+        state. Therefore, the stacked models and emission-line maps can be
+        regenerated on any pixel scale without requiring the original input
+        files, or re-running the fit.
 
         Parameters
         ----------
-        filepath : PathLike | None, optional
-            Destination path for the HDF5 file. If ``None`` (default),
+        filepath : PathLike, optional
+            The destination path for the HDF5 file. If ``None`` (default),
             writes to
             ``<multireg_out_dir>/regions_<obj_id:05d>_z_<obj_z>_fit.hdf5``.
         overwrite : bool, optional
-            If ``True`` (default), overwrite an existing file at ``filepath``.
+            If ``True`` (default), overwrite an existing file at
+            ``filepath``.
 
         Returns
         -------
         Path
             The location of the written HDF5 file.
+
+        Raises
+        ------
+        RuntimeError
+            If `fit_at_z()` has not yet been run to populate
+            ``out_coeffs``.
         """
         if not hasattr(self, "out_coeffs"):
             raise RuntimeError(
@@ -223,30 +1422,14 @@ class MultiRegionFit:
         if filepath.is_file() and not overwrite:
             return filepath
 
-        # Ensure the template sampler has evaluated and cached the best-fit spectra
-        self._ensure_forward_model_ready()
-        self.template_sampler.gen_all_spectra_from_seeds(
-            model_seeds=self.best_model_seeds,
-            extra_region_idxs=self.best_id_shifts,
-            n_extra_samples=self.n_shifted_samples,
-            shared_memory_manger=self.smm,
-            shared_memory_name=self.shm_model_spectra.name,
-            shared_memory_shape=self.model_spectra_arr.shape,
-        )
+        self._get_spectra_for_seeds(self.best_model_seeds, self.best_id_shifts)
 
-        # Serialize MultiBeam to an in-memory FITS byte stream
-        beam_hdul = self.MB.write_master_fits(get_hdu=True)
-        beam_buf = io.BytesIO()
-        beam_hdul.writeto(beam_buf, output_verify="silentfix")
-        beam_bytes = np.frombuffer(beam_buf.getvalue(), dtype=np.uint8)
-
-        # Serialize regions_phot_cat and iteration table to ECSV strings
         phot_buf = io.StringIO()
         self.regions_phot_cat.write(phot_buf, format="ascii.ecsv")
 
         with h5py.File(filepath, "w") as f:
-            # 1. Fit and provenance metadata
             grp_meta = f.create_group("meta")
+            grp_meta.attrs["format_version"] = 2
             grp_meta.attrs["obj_id"] = int(self.obj_id)
             grp_meta.attrs["obj_z"] = float(self.obj_z)
             grp_meta.attrs["ra"] = float(self.ra)
@@ -257,6 +1440,7 @@ class MultiRegionFit:
             grp_meta.attrs["poly_order"] = int(self.poly_order)
             grp_meta.attrs["pedestal"] = float(self.pedestal)
             grp_meta.attrs["temp_offset"] = int(self.temp_offset)
+            grp_meta.attrs["n_bg_rows"] = int(self.n_bg_rows)
             grp_meta.attrs["n_samples"] = int(self.n_samples)
             grp_meta.attrs["n_shifted"] = int(self.n_shifted)
             grp_meta.attrs["n_shifted_samples"] = int(self.n_shifted_samples)
@@ -264,33 +1448,18 @@ class MultiRegionFit:
             grp_meta.attrs["best_iter"] = int(self.best_iter)
             grp_meta.attrs["chi2"] = float(self.best_chi2)
             grp_meta.attrs["chi2nu"] = float(self.chi2nu)
-            grp_meta.attrs["dof"] = int(self.MB.DoF)
+            grp_meta.attrs["dof"] = int(self.data_model.dof)
             grp_meta.attrs["unique_temp"] = int(self.best_unique_temp)
             grp_meta.attrs["pline_json"] = dumps_numpy_json(self.pline)
-            grp_meta.attrs["multibeam_kwargs_json"] = dumps_numpy_json(
-                self.multibeam_kwargs
-            )
             if self.binned_data_path is not None:
                 grp_meta.attrs["binned_data_path"] = str(self.binned_data_path)
-            if self.beam_path is not None:
-                grp_meta.attrs["beam_path"] = str(self.beam_path)
             if self.sed_fit_result is not None:
                 grp_meta.attrs["sed_metadata_json"] = dumps_numpy_json(
                     self.sed_fit_result.metadata
                 )
 
-            # 2. Embedded MultiBeam cutouts & background solutions
-            grp_beams = f.create_group("beams")
-            grp_beams.create_dataset(
-                "master_fits_bytes", data=beam_bytes, compression="gzip"
-            )
-            beam_bgs = np.array(
-                [getattr(b, "background", 0.0) for b in self.MB.beams],
-                dtype=float_dtype,
-            )
-            grp_beams.create_dataset("background", data=beam_bgs)
+            self.data_model.to_hdf5(f.create_group("data_model"))
 
-            # 3. Spatial regions & photometric catalogue
             grp_reg = f.create_group("regions")
             grp_reg.create_dataset(
                 "seg_map", data=self.regions_seg_map, compression="gzip"
@@ -299,14 +1468,12 @@ class MultiRegionFit:
             grp_reg.attrs["seg_header"] = self.regions_seg_hdr.tostring()
             grp_reg.attrs["phot_cat_ecsv"] = phot_buf.getvalue()
 
-            # 4. Best-fit coefficients, uncertainties, and seeds
             grp_res = f.create_group("fit_results")
             grp_res.create_dataset("out_coeffs", data=self.out_coeffs)
             grp_res.create_dataset("coeffs_errs", data=self.coeffs_errs)
             grp_res.create_dataset("best_model_seeds", data=self.best_model_seeds)
             grp_res.create_dataset("best_id_shifts", data=self.best_id_shifts)
             grp_res.create_dataset("spec_wavs", data=self.spec_wavs)
-
             if (
                 hasattr(self, "output_table_path")
                 and Path(self.output_table_path).is_file()
@@ -315,9 +1482,7 @@ class MultiRegionFit:
                     self.output_table_path
                 ).read_text()
 
-            # 5. Polymorphic template sampler state
-            grp_sampler = f.create_group("template_sampler")
-            self.template_sampler.to_hdf5(grp_sampler)
+            self.template_sampler.to_hdf5(f.create_group("template_sampler"))
 
         return filepath
 
@@ -326,28 +1491,37 @@ class MultiRegionFit:
         cls,
         filepath: PathLike,
         out_dir: PathLike | None = None,
-    ) -> "MultiRegionFit":
+    ) -> Self:
         """
-        Reconstruct a `MultiRegionFit` instance from a self-contained HDF5 file.
+        Reconstruct a `MultiRegionFit` instance from an HDF5 file.
 
         Parameters
         ----------
         filepath : PathLike
-            Path to the HDF5 archive written by `save_fit`.
-        out_dir : PathLike | None, optional
-            Override the output directory used when regenerating line maps or
-            stacked spectra. If ``None`` (default), uses the parent directory
-            of ``filepath``.
+            The path to the HDF5 archive written by `save_fit`.
+        out_dir : PathLike, optional
+            Override the output directory used when regenerating line maps
+            or stacked spectra. If ``None`` (default), uses the parent
+            directory of ``filepath``.
 
         Returns
         -------
         MultiRegionFit
-            A restored fitter instance ready to call `gen_line_maps` or
-            `gen_stacked_spectra`.
+            A restored fitter instance.
         """
+
+        from wfss_tools.grism.backends.grizli import GrizliBeamBackend
+
         filepath = Path(filepath)
         obj = cls.__new__(cls)
-        obj.smm = None
+        obj._stacked_A = None
+        obj._memmap_path = None
+        obj._A_nuis = None
+        obj._backend_prepared = False
+        obj._cached_spec_key = None
+        obj._cached_best_full_model = None
+        obj._cached_best_tmpl_model = None
+        obj.beam_path = None
 
         with h5py.File(filepath, "r") as f:
             meta = f["meta"]
@@ -361,6 +1535,7 @@ class MultiRegionFit:
             obj.poly_order = int(meta.attrs["poly_order"])
             obj.pedestal = float(meta.attrs["pedestal"])
             obj.temp_offset = int(meta.attrs["temp_offset"])
+            obj.n_bg_rows = int(meta.attrs.get("n_bg_rows", 0))
             obj.n_samples = int(meta.attrs["n_samples"])
             obj.n_shifted = int(meta.attrs["n_shifted"])
             obj.n_shifted_samples = int(meta.attrs["n_shifted_samples"])
@@ -370,17 +1545,12 @@ class MultiRegionFit:
             obj.chi2nu = float(meta.attrs["chi2nu"])
             obj.best_unique_temp = int(meta.attrs["unique_temp"])
             obj.pline = loads_numpy_json(meta.attrs["pline_json"])
-            obj.multibeam_kwargs = loads_numpy_json(meta.attrs["multibeam_kwargs_json"])
 
             obj.binned_data_path = (
                 Path(meta.attrs["binned_data_path"])
                 if "binned_data_path" in meta.attrs
                 else None
             )
-            obj.beam_path = (
-                Path(meta.attrs["beam_path"]) if "beam_path" in meta.attrs else None
-            )
-
             if "sed_metadata_json" in meta.attrs:
                 obj.sed_fit_result = SEDFitResult(
                     fitter_name="restored",
@@ -391,35 +1561,11 @@ class MultiRegionFit:
             else:
                 obj.sed_fit_result = None
 
-            # Restore MultiBeam from embedded FITS bytes
-            beam_bytes = f["beams/master_fits_bytes"][:].tobytes()
-            with fits.open(io.BytesIO(beam_bytes), lazy_load_hdus=False) as hdul:
-                n_beams = int(hdul[0].header["COUNT"])
-                i0 = 1
-                beam_cutouts = []
-                for i in range(n_beams):
-                    key = f"NEXT{i:04d}"
-                    next_i = int(hdul[0].header[key]) if key in hdul[0].header else 6
-                    beam_cutouts.append(
-                        BeamCutout(
-                            fits_file=hdul[i0 : i0 + next_i],
-                            min_mask=obj.multibeam_kwargs.get("min_mask", 0.01),
-                            min_sens=obj.multibeam_kwargs.get("min_sens", 0.08),
-                            mask_resid=obj.multibeam_kwargs.get("mask_resid", True),
-                            restore_medfilt=obj.multibeam_kwargs.get(
-                                "restore_medfilt", False
-                            ),
-                        )
-                    )
-                    i0 += next_i
+            if "data_model" in f:
+                obj.data_model = SpectralDataModel.load_from_hdf5(f["data_model"])
+            else:
+                raise KeyError("HDF5 archive does not contain 'data_model' group.")
 
-            obj.MB = MultiBeam(beams=beam_cutouts, **obj.multibeam_kwargs)
-
-            obj.MB.init_poly_coeffs(poly_order=obj.poly_order)
-            for ib, bg_val in enumerate(f["beams/background"][:]):
-                obj.MB.beams[ib].background = float(bg_val)
-
-            # Restore spatial regions & photometric catalogue
             grp_reg = f["regions"]
             obj.regions_seg_map = grp_reg["seg_map"][:]
             obj.regions_seg_ids = grp_reg["seg_ids"][:]
@@ -430,7 +1576,6 @@ class MultiRegionFit:
             )
             obj.n_regions = len(obj.regions_phot_cat)
 
-            # Restore fit solution
             grp_res = f["fit_results"]
             obj.out_coeffs = grp_res["out_coeffs"][:]
             obj.coeffs_errs = grp_res["coeffs_errs"][:]
@@ -438,836 +1583,16 @@ class MultiRegionFit:
             obj.best_id_shifts = grp_res["best_id_shifts"][:]
             obj.spec_wavs = grp_res["spec_wavs"][:]
 
-            # Restore polymorphic template sampler
             obj.template_sampler = TemplateSampler.load_from_hdf5(f["template_sampler"])
 
         obj.multireg_out_dir = Path(out_dir) if out_dir is not None else filepath.parent
         obj.out_dir = obj.multireg_out_dir.parent
         obj.temp_dir = Path.cwd()
-        obj._reproject_region_seg_maps()
-
         return obj
 
-    def load_inputs(
-        self,
-        beam_path: PathLike | None = None,
-        binned_data_path: PathLike | None = None,
-    ) -> None:
-        """
-        Load the Stage 1 aligned beams, binned photometry, and segmentation map.
-
-        Parameters
-        ----------
-        beam_path : PathLike | None, optional
-            Override ``self.beam_path``.
-        binned_data_path : PathLike | None, optional
-            Override ``self.binned_data_path``.
-
-        Raises
-        ------
-        FileNotFoundError
-            If either ``beam_path`` or ``binned_data_path`` does not exist.
-        ValueError
-            If ``binned_data_path`` has not been set.
-        """
-        if beam_path is not None:
-            self.beam_path = Path(beam_path)
-        if binned_data_path is not None:
-            self.binned_data_path = Path(binned_data_path)
-
-        if self.binned_data_path is None:
-            raise ValueError(
-                "`binned_data_path` must be supplied to load Stage 1 inputs."
-            )
-        if not self.beam_path.is_file():
-            raise FileNotFoundError(
-                f"Aligned beams file does not exist: {self.beam_path}"
-            )
-        if not self.binned_data_path.is_file():
-            raise FileNotFoundError(
-                f"Binned photometry file does not exist: {self.binned_data_path}"
-            )
-
-        self.MB = MultiBeam(beams=str(self.beam_path), **self.multibeam_kwargs)
-        self.ra, self.dec = self.MB.ra, self.MB.dec
-
-        self.regions_phot_cat = Table.read(self.binned_data_path, "PHOT_CAT")
-        self.n_regions = len(self.regions_phot_cat)
-
-        with fits.open(self.binned_data_path) as hdul:
-            self.regions_seg_map = hdul["SEG_MAP"].data.copy()
-            self.regions_seg_hdr = hdul["SEG_MAP"].header.copy()
-            self.regions_seg_wcs = WCS(self.regions_seg_hdr)
-
-        self.regions_seg_ids = np.asarray(self.regions_phot_cat["bin_id"], dtype=int)
-
-    def run_all(self):
-        """
-        Run the multi-region grism fit based on the current configuration.
-        """
-        if not hasattr(self, "MB") or not hasattr(self, "regions_seg_ids"):
-            self.load_inputs()
-
-        return self.fit_at_z(self.obj_z, **self.grism_fit_kwargs)
-
-    def import_config(self, config: dict | PathLike):
-        """
-        Parse a configuration file and set class attributes accordingly.
-
-        Parameters
-        ----------
-        config : dict | PathLike
-            Either a dictionary, or the TOML-formatted configuration file
-            containing the parameters to use for the fit.
-        """
-
-        if isinstance(config, dict):
-            cfg = config
-        elif isinstance(config, PathLike) or isinstance(config, str):
-            import tomllib
-
-            with open(config, "rb") as f:
-                cfg = tomllib.load(f)
-        else:
-            raise TypeError("Cannot import config.")
-
-        self.root_dir = Path(cfg.get("files", {}).get("root_dir", "/"))
-        self.out_dir = self.root_dir / cfg.get("files", {}).get("out_dir", ".")
-        self.out_dir.mkdir(exist_ok=True, parents=True)
-
-        grism_cfg = cfg.get("grism", {})
-        self.field_name = grism_cfg["field_name"]
-
-        multibeam_kwargs = grism_cfg.get("multibeam_kwargs", {})
-
-        default_multib_kwargs = {
-            "min_mask": 0.0,
-            "min_sens": 0.0,
-            "mask_resid": False,
-            "verbose": False,
-            "fcontam": 0.2,
-            "group_name": self.field_name,
-        }
-        self.multibeam_kwargs = recursive_merge(default_multib_kwargs, multibeam_kwargs)
-
-        self.grism_fit_kwargs = {
-            "fit_background": grism_cfg.get("fit_background", True),
-            "poly_order": grism_cfg.get("poly_order", 0),
-            "n_samples": grism_cfg.get("n_region_samples", 3),
-            "n_iters": grism_cfg.get("n_iters", 10),
-            "bad_pa_threshold": grism_cfg.get("bad_pa_threshold", 1.6),
-            "spec_wavs": grism_cfg.get("spec_wavs", None),
-            "oversamp_factor": grism_cfg.get("oversamp_factor", 1),
-            "veldisp": grism_cfg.get("veldisp", 50),
-            "out_dir": grism_cfg.get("out_dir", "multiregion"),
-            "temp_dir": grism_cfg.get("temp_dir", None),
-            "memmap": grism_cfg.get("memmap", False),
-            "cpu_count": grism_cfg.get("cpu_count", -1),
-            "overwrite": grism_cfg.get("overwrite", False),
-            "use_lines": grism_cfg.get("use_lines", CLOUDY_LINE_MAP),
-            "save_lines": grism_cfg.get("save_lines", True),
-            "save_stacks": grism_cfg.get("save_stacks", True),
-            "pline": grism_cfg.get("pline", DEFAULT_PLINE),
-            "seed": grism_cfg.get("seed", 2744),
-            "nnls_method": grism_cfg.get("nnls_method", "scipy"),
-            "nnls_iters": grism_cfg.get("nnls_iters", 10),
-            "nnls_tol": grism_cfg.get("nnls_tol", 1e-5),
-            "n_shifted": grism_cfg.get("n_shifted", 2),
-            "n_shifted_samples": grism_cfg.get("n_shifted_samples", 1),
-            "cache_spec": grism_cfg.get("cache_spec", False),
-        }
-
-    def add_sed_info(self, header: fits.Header) -> fits.Header:
-        """
-        Update a header with information about the binned data and 2D SED fitting.
-
-        Parameters
-        ----------
-        header : fits.Header
-            The original header.
-
-        Returns
-        -------
-        fits.Header
-            The updated header.
-        """
-        if self.binned_data_path is not None:
-            header["MRBPPCAT"] = (
-                str(self.binned_data_path),
-                "The binned photometric catalogue and segmentation map.",
-            )
-
-        if self.sed_fit_result is not None:
-            for key, val in self.sed_fit_result.metadata.items():
-                header[key] = val
-
-        return header
-
-    def fit_at_z(
-        self,
-        z: float = 0.0,
-        template_sampler: TemplateSampler | None = None,
-        fit_background: bool = True,
-        poly_order: int = 0,
-        n_samples: int = 3,
-        n_iters: int = 10,
-        bad_pa_threshold: float | None = 1.6,
-        spec_wavs: ArrayLike | None = None,
-        oversamp_factor: int = 1,
-        veldisp: float = 50,
-        direct_images: None = None,
-        out_dir: PathLike | None = None,
-        temp_dir: PathLike | None = None,
-        memmap: bool = False,
-        cpu_count: int = -1,
-        overwrite: bool = False,
-        use_lines: dict = CLOUDY_LINE_MAP,
-        save_lines: bool = True,
-        save_stacks: bool = True,
-        pline: dict = DEFAULT_PLINE,
-        seed: int = 2744,
-        nnls_method: str = "scipy",
-        nnls_iters: int = 100,
-        nnls_tol: float = 1e-5,
-        n_shifted: int = 2,
-        n_shifted_samples: int = 1,
-        cache_spec: bool = False,
-    ):
-        """
-        Fit the object at a specified redshift.
-
-        Parameters
-        ----------
-        z : float, optional
-            The redshift at which the object will be fitted, by default 0.
-        template_sampler : TemplateSampler | None, optional
-            An initialised `~wfss_tools.grism.samplers.TemplateSampler`
-            providing spectral templates for each spatial region. If
-            ``None`` (default), uses ``self.template_sampler``.
-        fit_background : bool, optional
-            Fit a constant background level, by default ``True``.
-        poly_order : int, optional
-            Fit a polynomial function to the spectrum, with a default
-            order of ``0``.
-        n_samples : int, optional
-            The number of samples to draw from the joint posterior
-            distributions in each region, by default ``3``.
-        n_iters : int, optional
-            The number of iterations to perform when fitting, by default
-            ``10``.
-        bad_pa_threshold : float | None, optional
-            The threshold for identifying bad PAs before fitting. By
-            default ``1.6``, if ``None`` all beams will be used.
-        spec_wavs : ArrayLike | None, optional
-            The wavelength sampling to use when generating the template
-            spectra from the posterior distributions. The default value
-            of ``None`` sets this to the :math:`1.0 - 2.3\\mu\\rm{m}`
-            range in :math:`22.5\\mathring{A}` steps.
-        oversamp_factor : int, optional
-            The factor by which the region segmentation map is oversampled
-            before reprojecting to the beam coordinate system. This
-            significantly slows down the model generation, but is
-            essential to ensure that the template spectra correspond to
-            the correct pixels in the NIRISS detector frame, and defaults
-            to a factor of ``1``.
-        veldisp : float, optional
-            The velocity dispersion of the template spectra in km/s, by
-            default ``50``.
-        direct_images : _type_, optional
-            WIP, may allow for changing beam direct images at some point.
-            By default ``None``.
-        out_dir : PathLike | None, optional
-            Where the output files will be written. If ``None`` (default),
-            files will be written to ``self.out_dir/multiregion``.
-        temp_dir : PathLike | None, optional
-            The temporary directory to use for memmapped files (if
-            ``memmap==True``). If ``None`` (default), the current working
-            directory will be used.
-        memmap : bool, optional
-            Whether to use a memmap to store large files. By default
-            ``False``. If ``True``, the large model array will be written
-            to a temporary array on disk.
-        cpu_count : int, optional
-            The number of CPUs to use for multiprocessing, by default -1.
-        overwrite : bool, optional
-            If ``True``, overwrite any existing fit. By default ``False``,
-            and will attempt to load a previous fit.
-        use_lines : ArrayLike, optional
-            A list of lines, for which a 2D map will be generated based on
-            the multi-region fit. Each item in the list should be a
-            ``dict``, containing the following keys:
-
-            * ``"cloudy"`` : The name of one or more lines following the
-              ``Cloudy`` nomenclature
-              (`Ferland+17 <https://ui.adsabs.harvard.edu/abs/2017RMxAA..53..385F/abstract>`__).
-            * ``"grizli"`` : The name of the emission line in `grizli`, or
-              any other desired name.
-            * ``"wave"`` : The rest-frame vacuum wavelength of the line.
-
-        save_lines : bool, optional
-            Save the drizzled emission line maps, matching the `grizli`
-            output format. By default ``True``.
-        save_stacks : bool, optional
-            Save the stacked beams, full models, and continuum models. The
-            output format differs from grizli in that these stacks are not
-            drizzled to account for the subpixel shifts. By default
-            ``True``.
-        pline : dict, optional
-            Parameters for generating the drizzled emission line maps.
-            Defaults to `~wfss_tools.grism.DEFAULT_PLINE`.
-        seed : int | None, optional
-            The seed for the random sampling, by default 2744. If None,
-            then a new seed will be generated each time this method is
-            called.
-        nnls_method : str, optional
-            The method to use for finding the best-fit coefficients for
-            the set of templates. Must be one of "scipy", "numba", or
-            "adelie" (ordered in increasing speed). By default, "scipy"
-            will be used.
-        nnls_iters : int or ArrayLike, optional
-            The maximum number of iterations to attempt if the NNLS
-            solution has not converged to the specified tolerance. If more
-            than one value is passed, a two-stage fit will be run, whereby
-            the best-fit solution from the first ``n_iters`` attempts will
-            be re-fit with ``nnls_iters[0]`` iterations. This is only
-            relevant if ``nnls_method != "scipy"``.
-        nnls_tol : float or ArrayLike, optional
-            The desired tolerance for the NNLS solver. As with
-            ``nnls_iters``, the second value can be used to perform a more
-            precise fit after the initial ``n_iters`` attempts.
-        n_shifted : int or None, optional
-            This allows for drawing additional posterior samples from
-            other regions of the object. Regions will be selected
-            randomly, with no preference as to spatial or spectral
-            coherence (they are selected by shifting each segmentation map
-            id when generating the models, hence the name). This reduces
-            the chance of template mismatch based on the SED fit. By
-            default, 2 additional regions will be used.
-        n_shifted_samples : int or None, optional
-            This determines the number of samples drawn from each of the
-            additional regions (i.e. the total number of samples is given
-            by ``n_samples + n_shifted * n_shifted_samples``). By default,
-            only 1 sample is drawn from each extra region.
-        cache_spec : bool, optional
-            Pre-generate the spectra before forward modelling. Can give a
-            large speedup if running for many iterations, at the cost of
-            additional disk space.
-
-        Returns
-        -------
-        tuple
-            Exact form of return still WIP.
-        """
-
-        if not hasattr(self, "MB") or not hasattr(self, "regions_seg_ids"):
-            self.load_inputs()
-
-        if template_sampler is not None:
-            self.template_sampler = template_sampler
-
-        if self.template_sampler is None:
-            raise ValueError(
-                "`template_sampler` must be passed to `MultiRegionFit` or "
-                "`fit_at_z()`."
-            )
-
-        if nnls_method == "adelie":
-            try:
-                # Reset core binding, interferes with python process affinity
-                os.environ["OMP_PROC_BIND"] = "FALSE"
-
-                import adelie
-
-                log_with_offset("Using `adelie` solver.", blank_lines=-1)
-                HAS_ADELIE = True
-            except:
-                HAS_ADELIE = False
-
-        nnls_iters = np.atleast_1d(nnls_iters).astype(int)
-        nnls_tol = np.atleast_1d(nnls_tol)
-        TWO_STAGE = (len(nnls_iters) > 1) | (len(nnls_tol) > 1)
-
-        if spec_wavs is None:
-            spec_wavs = getattr(
-                self.template_sampler,
-                "spec_wavs",
-                np.arange(10000.0, 23000.0, 22.5),
-            )
-
-        self.spec_wavs = spec_wavs
-
-        self.seed = seed
-
-        if memmap:
-            if temp_dir is None:
-                temp_dir = Path.cwd()
-            else:
-                temp_dir = Path(temp_dir)
-                temp_dir.mkdir(exist_ok=True, parents=True)
-
-        if not out_dir:
-            multireg_out_dir = self.out_dir / "multiregion"
-        else:
-            multireg_out_dir = self.out_dir / Path(out_dir)
-
-        multireg_out_dir.mkdir(exist_ok=True, parents=True)
-
-        if bad_pa_threshold is not None:
-            out = self.MB.check_for_bad_PAs(
-                chi2_threshold=bad_pa_threshold,
-                poly_order=1,
-                reinit=True,
-                fit_background=True,
-            )
-            fit_log, keep_dict, has_bad = out
-            if has_bad:
-                print(f"Has bad PA!  Final list: {keep_dict}\n{fit_log}")
-
-        self.MB.init_poly_coeffs(poly_order=poly_order)
-
-        if fit_background:
-            self.fit_bg = True
-            A = np.vstack((self.MB.A_bg, self.MB.A_poly))
-        else:
-            self.fit_bg = False
-            A = self.MB.A_poly * 1
-
-        self.n_samples = n_samples
-        self.n_shifted = n_shifted
-        self.n_shifted_samples = n_shifted_samples
-
-        # Try to allow for both memory and file-backed multiprocessing of
-        # large arrays
-
-        for ib, beam in enumerate(self.MB.beams):
-            repr_seg_map = reproject_interp(
-                (self.regions_seg_map, self.regions_seg_wcs),
-                beam.direct.wcs,
-                beam.beam.sh,
-                return_footprint=False,
-                order=0,
-            )
-            repr_seg_map[~np.isfinite(repr_seg_map)] = 0
-            self.MB.beams[ib].regions_seg_map = repr_seg_map
-
-        # The total number of templates
-        NTEMP = self.n_regions * n_samples
-        if self.n_shifted > 0:
-            NTEMP += self.n_regions * self.n_shifted * self.n_shifted_samples
-
-        # Non-template rows in A (background and polynomial components)
-        self.temp_offset = A.shape[0]
-
-        # Set up both the shared memory and process pool
-        self.initialise_shared_memory(
-            self.n_samples + (self.n_shifted * self.n_shifted_samples)
-        )
-
-        cpu_count = multiprocessing.cpu_count() if cpu_count < 0 else cpu_count
-        self.initialise_process_pool(cpu_count)
-
-        self.stacked_A[: self.temp_offset] = A[:, self.MB.fit_mask]
-
-        # Allow for background fitting by including an offset
-        if fit_background:
-            pedestal = 0.04
-        else:
-            pedestal = 0.0
-
-        y = self.MB.scif[self.MB.fit_mask] + pedestal
-        y *= self.MB.sivarf[self.MB.fit_mask]
-
-        y = y.astype(float_dtype)
-
-        sivarf_masked = self.MB.sivarf[self.MB.fit_mask]
-
-        # TODO: make the output name a parameter?
-        self.output_table_path = multireg_out_dir / (
-            f"{self.obj_id}_{len(np.unique(self.regions_phot_cat["bin_id"]))}"
-            f"bins_{n_iters}iters_{n_samples}samples_z_{self.obj_z}_sig_{veldisp}.ecsv"
-        )
-
-        # The function to produce the templates - only a couple of
-        # parameters change on each iteration.
-        fwd_model_fn = partial(
-            worker_forward_model,
-            spec_wavs=self.spec_wavs,
-            temp_offset=self.temp_offset,
-            memmap=memmap,
-        )
-
-        # These column names should be fixed for all objects
-        init_col_names = [
-            "iteration",
-            "chi2",
-            "max_nnls_iters",
-            "solve_nnls_iters",
-            "nnls_tol",
-            "model_seeds",
-            "id_shifts",
-            "n_shifted_samples",
-            "fitting_time",
-            "total_time",
-            "unique_temp",
-        ]
-
-        total_iters = n_iters + int(TWO_STAGE)
-
-        # Construct the table if it doesn't already exist
-        try:
-            output_table = Table.read(self.output_table_path, format="ascii.ecsv")
-            assert np.logical_not(overwrite)
-        except:
-            output_table = Table(
-                [
-                    np.zeros(total_iters),
-                    np.full(total_iters, np.nan),
-                    *np.zeros((3, total_iters)),
-                    np.zeros((total_iters, n_samples), dtype=int),
-                    np.zeros((total_iters, self.n_shifted), dtype=int),
-                    *np.zeros((4, total_iters)),
-                    *np.zeros((self.temp_offset, total_iters)),
-                    *np.zeros(
-                        (
-                            self.n_regions,
-                            total_iters,
-                            self.n_samples + (self.n_shifted * self.n_shifted_samples),
-                        )
-                    ),
-                ],
-                names=init_col_names
-                + [f"base_coeffs_{b}" for b in np.arange(self.temp_offset)]
-                + [f"bin_{p}" for p in self.regions_phot_cat["bin_id"]],
-                dtype=[int, float, int, int, float, int, int, int, float, float, int]
-                + [float] * self.temp_offset
-                + [float] * self.n_regions,
-            )
-
-        # Check if seed was previously set, write to table if not
-        seed = output_table.meta.get("RNGSEED", [self.seed])[0]
-        output_table.meta["RNGSEED"] = (self.seed, "Random seed")
-
-        output_table.meta["ID"] = (self.obj_id, "Object ID")
-        output_table.meta["RA"] = (self.ra, "Right Ascension")
-        output_table.meta["DEC"] = (self.dec, "Declination")
-        output_table.meta["Z"] = (self.obj_z, "Best-fit redshift")
-        output_table.meta["DOF"] = (self.MB.DoF, "Degrees of freedom (active pixels)")
-
-        # Check if the table length matches the expected number of iterations
-        n_prev_iters = np.max(
-            (output_table["iteration"] + 1)[np.isfinite(output_table["chi2"])],
-            initial=0,
-        )
-
-        if n_prev_iters < total_iters:
-
-            output_table.write(
-                self.output_table_path, overwrite=True, format="ascii.ecsv"
-            )
-
-            iterations = np.arange(n_prev_iters, total_iters)
-
-            # Pass `verbose` parameter as 0, 1, 2:
-            # 0 : No info printed anywhere
-            # 1 : tqdm progress bars
-            # 2 : all info printed
-            # Look into using logging module as well
-            # for iteration in tqdm(iterations):
-            #     import time
-            #     time.sleep(2)
-            #     continue
-            for iteration in iterations:
-                try:
-                    curr_line = (
-                        f"Minimum chi2: {np.nanmin(output_table["chi2"]):.3f}"
-                        f"\t\t(Iteration {np.nanargmin(output_table["chi2"])})"
-                    )
-                except:
-                    curr_line = "Minimum chi2: ---"
-                log_with_offset("", curr_line=curr_line)
-
-                # On the final iteration, reuse the samples from the current
-                # best-fit solution
-                if TWO_STAGE and (iteration == iterations[-1]):
-
-                    best_iter = np.nanargmin(output_table["chi2"])
-
-                    model_seeds = np.array(
-                        [int(s) for s in output_table["model_seeds"][best_iter]]
-                    )
-                    id_shifts = np.array(
-                        [int(s) for s in output_table["id_shifts"][best_iter]]
-                    )
-                else:
-                    model_seeds, id_shifts = (
-                        self.template_sampler.gen_model_seeds_from_iter(
-                            iteration, self.n_samples, self.n_shifted
-                        )
-                    )
-
-                log_with_offset(
-                    f"Iteration {iteration}, {model_seeds=}, {id_shifts=}",
-                    curr_line=curr_line,
-                )
-                t0 = time()
-
-                # Generate the template spectra
-                log_with_offset(f"Generating models...", curr_line=curr_line)
-
-                self.template_sampler.gen_all_spectra_from_seeds(
-                    model_seeds=model_seeds,
-                    extra_region_idxs=id_shifts,
-                    n_extra_samples=self.n_shifted_samples,
-                    shared_memory_manger=self.smm,
-                    shared_memory_name=self.shm_model_spectra.name,
-                    shared_memory_shape=self.model_spectra_arr.shape,
-                )
-
-                t0p5 = time()
-                log_with_offset(
-                    LINE_UP + f"Generating models...    DONE in {t0p5-t0:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                # Generate the forward-modelled spectra
-                log_with_offset(f"Dispersing spectra...", curr_line=curr_line)
-                self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-                t1 = time()
-                log_with_offset(
-                    LINE_UP + f"Dispersing spectra...    DONE in {t1-t0p5:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                # Remove any negative or zero templates
-                ok_temp = np.ones(self.stacked_A.shape[0], dtype=bool)
-                summed_temps = np.sum(self.stacked_A[self.temp_offset :], axis=1)
-
-                ok_tmpl = summed_temps > 0
-
-                # TODO: finding which of the forward modelled templates are unique is
-                # the main bottleneck here. We make the assumption that the sum is
-                # unlikely to be identical between two different models.
-                # print (np.isnan(self.stacked_A).sum())
-                # _, unique_idxs = np.unique(self.stacked_A, axis=0, return_index=True)
-                _, unique_idxs = np.unique(summed_temps, return_index=True)
-                unique_temp_mask = np.zeros_like(ok_tmpl)
-                unique_temp_mask[unique_idxs] = True
-                ok_temp[self.temp_offset :] = ok_tmpl & unique_temp_mask
-
-                out_coeffs = np.zeros(self.stacked_A.shape[0])
-
-                # self.stacked_A /= temp_norm[:,None]
-
-                # print (self.stacked_A)
-
-                # Transpose the template array
-                stacked_Ax = self.stacked_A[ok_temp].T
-                # Multiply in place
-                np.multiply(stacked_Ax, sivarf_masked[:, np.newaxis], out=stacked_Ax)
-
-                # temp_norm = np.ones(stacked_Ax.shape[1])
-                # temp_norm = y.sum() / np.sum(stacked_Ax, axis=0)
-
-                # stacked_Ax *= temp_norm[None,:]
-
-                # Change the max iters and tolerance for the final iteration
-                if TWO_STAGE and (iteration == iterations[-1]):
-                    log_with_offset("Final iteration", curr_line=curr_line)
-                    _nnls_i = nnls_iters[1]
-                    _nnls_t = nnls_tol[1]
-                else:
-                    _nnls_i = nnls_iters[0]
-                    _nnls_t = nnls_tol[0]
-
-                log_with_offset("NNLS fitting...         ", curr_line=curr_line)
-
-                # Three different methods of fitting, each with different call
-                # signatures and return values
-                if nnls_method == "adelie" and HAS_ADELIE:
-
-                    stacked_Ax_ad = adelie.matrix.dense(stacked_Ax, n_threads=cpu_count)
-                    state = adelie.solver.bvls(
-                        stacked_Ax_ad,
-                        y,
-                        lower=np.zeros(stacked_Ax.shape[-1], dtype=float_dtype),
-                        upper=np.full(stacked_Ax.shape[-1], np.inf, dtype=float_dtype),
-                        max_iters=_nnls_i,
-                        tol=_nnls_t,
-                        n_threads=cpu_count,
-                    )
-                    state.solve()
-                    state_iters = deepcopy(state.iters)
-                    coeffs = deepcopy(state.beta)
-
-                    del state, stacked_Ax_ad
-
-                elif nnls_method == "test":
-
-                    coeffs = test_nnls(
-                        stacked_Ax,
-                        y,
-                        tol=_nnls_t,
-                        max_iter=_nnls_i,
-                    )
-
-                elif nnls_method == "numba":
-
-                    nnls_solver = CDNNLS(stacked_Ax, y)
-                    nnls_solver.run(n_iter=_nnls_i, epsilon=_nnls_t)
-                    coeffs = nnls_solver.w
-
-                elif nnls_method == "fnnls":
-                    coeffs = fnnls(
-                        stacked_Ax,
-                        y,
-                        tolerance=_nnls_t,
-                        max_iterations=_nnls_i,
-                    )
-
-                elif nnls_method == "fennls":
-                    coeffs = fennls(
-                        stacked_Ax,
-                        y,
-                        tolerance=_nnls_t,
-                        max_iterations=_nnls_i,
-                    )
-                else:
-
-                    coeffs, rnorm, info = scipy.optimize._nnls._nnls(
-                        stacked_Ax, y, _nnls_i
-                    )
-
-                t2 = time()
-                log_with_offset(
-                    LINE_UP + f"NNLS fitting...         DONE in {t2-t1:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                out_coeffs[ok_temp] = coeffs
-                if fit_background:
-                    out_coeffs[: self.MB.N] -= pedestal
-
-                stacked_modelf = np.dot(out_coeffs, self.stacked_A)
-                chi2 = np.nansum(
-                    (
-                        self.MB.weightf[self.MB.fit_mask]
-                        * (self.MB.scif[self.MB.fit_mask] - stacked_modelf) ** 2
-                        * self.MB.ivarf[self.MB.fit_mask]
-                    )
-                )
-                output_table[iteration] = [
-                    iteration,
-                    chi2,
-                    _nnls_i,
-                    state_iters if (nnls_method == "adelie" and HAS_ADELIE) else 0,
-                    _nnls_t,
-                    model_seeds,
-                    id_shifts,
-                    self.n_shifted_samples,
-                    t2 - t1,
-                    time() - t0,
-                    ok_temp.sum(),
-                    *out_coeffs[: self.temp_offset],
-                    *out_coeffs[self.temp_offset :].reshape(self.n_regions, -1),
-                ]
-
-                output_table.write(self.output_table_path, overwrite=True)
-                log_with_offset(
-                    f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
-                )
-
-                # Reset the template arrays
-                self.stacked_A[self.temp_offset :].fill(0.0)
-                self.model_spectra_arr.fill(0.0)
-
-            del stacked_Ax
-
-        # There must be a better way to obtain the coefficients, but
-        # slicing tables is not entirely straightforward
-        best_iter = np.nanargmin(output_table["chi2"])
-        out_coeffs = np.asarray(
-            [
-                i
-                for d in output_table[best_iter][len(init_col_names) :]
-                for i in np.atleast_1d(d)
-            ]
-        ).ravel()
-
-        # Repopulate the background parameters for MultiBeam
-        if fit_background:
-            for ib, beam in enumerate(self.MB.beams):
-                # for k_i, (k, v) in enumerate(beam_info.items()):
-                # for ib in v["list_idx"]:
-                self.MB.beams[ib].background = out_coeffs[ib]
-
-        self.best_model_seeds = np.array(
-            [int(s) for s in output_table["model_seeds"][best_iter]]
-        )
-        self.best_id_shifts = np.array(
-            [int(s) for s in output_table["id_shifts"][best_iter]]
-        )
-
-        # Refill array with best model
-        print("Calculating covariance array...")
-        # shm_model_spectra_name, model_spectra_arr.shape = (
-        self.template_sampler.gen_all_spectra_from_seeds(
-            model_seeds=self.best_model_seeds,
-            extra_region_idxs=self.best_id_shifts,
-            n_extra_samples=self.n_shifted_samples,
-            shared_memory_manger=self.smm,
-            shared_memory_name=self.shm_model_spectra.name,
-            shared_memory_shape=self.model_spectra_arr.shape,
-        )
-
-        self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-
-        ok_temp = (np.sum(self.stacked_A, axis=1) > 0) & (out_coeffs != 0)
-        stacked_Ax = self.stacked_A[ok_temp, :].T * 1
-        stacked_Ax *= self.MB.sivarf[self.MB.fit_mask][:, np.newaxis]
-
-        try:
-            covar = grizli_utils.safe_invert(np.dot(stacked_Ax.T, stacked_Ax))
-        except:
-            N = ok_temp.sum()
-            covar = np.zeros((N, N))
-
-        covard = np.sqrt(covar.diagonal())
-
-        coeffs_errs = out_coeffs * 0.0
-        coeffs_errs[ok_temp] = covard
-
-        chi2nu = output_table["chi2"][best_iter] / (
-            self.MB.DoF - output_table["unique_temp"][best_iter]
-        )
-
-        # Store best-fit summary attributes on self for save_fit() / regeneration
-        self.out_coeffs = out_coeffs
-        self.coeffs_errs = coeffs_errs
-        self.best_iter = int(best_iter)
-        self.best_chi2 = float(output_table["chi2"][best_iter])
-        self.best_unique_temp = int(output_table["unique_temp"][best_iter])
-        self.chi2nu = float(chi2nu)
-        self.poly_order = poly_order
-        self.pedestal = pedestal
-        self.veldisp = veldisp
-        self.pline = pline
-        self.multireg_out_dir = multireg_out_dir
-
-        self.save_fit()
-
-        if save_stacks:
-            self.gen_stacked_spectra(
-                out_dir=multireg_out_dir, cpu_count=cpu_count, memmap=memmap
-            )
-
-        if save_lines:
-            self.gen_line_maps(
-                use_lines=use_lines,
-                pline=pline,
-                out_dir=multireg_out_dir,
-                cpu_count=cpu_count,
-                memmap=memmap,
-            )
+    # ---------------------------------------------------------------------
+    # Downstream science products (delegated to backend writers)
+    # ---------------------------------------------------------------------
 
     def gen_stacked_spectra(
         self,
@@ -1277,29 +1602,30 @@ class MultiRegionFit:
         memmap: bool = False,
     ) -> Path:
         """
-        Generate and write stacked 2D science, continuum, and nebular models.
+        Generate and write stacked science, continuum, and nebular models.
 
         Parameters
         ----------
-        out_dir : PathLike | None, optional
-            Output directory for the FITS file. If ``None`` (default), uses
-            ``self.multireg_out_dir``.
-        filename : str | None, optional
-            Output filename. If ``None`` (default), defaults to
+        out_dir : PathLike, optional
+            The output directory for the FITS file. If ``None`` (default),
+            uses ``self.multireg_out_dir``.
+        filename : str, optional
+            The output filename. If ``None`` (default), defaults to
             ``"regions_<obj_id:05d>_z_<obj_z>_stacked.fits"``.
         cpu_count : int, optional
-            Number of worker processes if the pool is not already active,
-            by default ``-1``.
+            The number of worker threads for forward modelling, by default
+            ``-1`` (all available).
         memmap : bool, optional
-            Whether to use a memory-mapped array for ``stacked_A``, by
-            default ``False``.
+            Whether to use a memory-mapped fallback buffer, by default
+            ``False``.
 
         Returns
         -------
         Path
-            Path to the written stacked FITS file.
+            The path to the written stacked FITS file.
         """
-        self._ensure_forward_model_ready(cpu_count=cpu_count, memmap=memmap)
+        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
         target_dir = (
             Path(out_dir)
@@ -1311,162 +1637,84 @@ class MultiRegionFit:
             filename or f"regions_{self.obj_id:05d}_z_{self.obj_z}_stacked.fits"
         )
 
-        fwd_model_fn = partial(
-            worker_forward_model,
-            spec_wavs=self.spec_wavs,
-            temp_offset=self.temp_offset,
-            memmap=memmap,
+        masked_modelf, _ = self._evaluate_best_fit_models(
+            cpu_count=eff_cpu_count, memmap=memmap
         )
-
-        # Populate background/polynomial basis rows
-        if self.fit_bg:
-            A = np.vstack((self.MB.A_bg, self.MB.A_poly))
-        else:
-            A = self.MB.A_poly * 1
-        self.stacked_A[: self.temp_offset] = A[:, self.MB.fit_mask]
-        self.stacked_A[self.temp_offset :].fill(0.0)
-
-        print("Generating models...")
-        self.template_sampler.gen_all_spectra_from_seeds(
-            model_seeds=self.best_model_seeds,
-            extra_region_idxs=self.best_id_shifts,
-            n_extra_samples=self.n_shifted_samples,
-            shared_memory_manger=self.smm,
-            shared_memory_name=self.shm_model_spectra.name,
-            shared_memory_shape=self.model_spectra_arr.shape,
-        )
-
-        self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-
-        masked_modelf = np.dot(self.out_coeffs, self.stacked_A)
-        self.stacked_A[self.temp_offset :].fill(0.0)
 
         print("Generating nebular lines...")
         self.template_sampler.gen_emline_spectra(emline=None)
+        emline_spectra = np.asarray(
+            self.template_sampler.model_emline_spectra, dtype=float_dtype
+        ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
 
-        full_temp_arr = deepcopy(self.model_spectra_arr)
-        self.model_spectra_arr[:] = self.template_sampler.model_emline_spectra.reshape(
-            self.model_spectra_arr.shape
+        masked_nebularf = self._evaluate_model_from_spectra(
+            emline_spectra,
+            self.out_coeffs,
+            cpu_count=eff_cpu_count,
+            memmap=memmap,
+            include_nuisance=False,
         )
-
-        self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-
-        masked_nebularf = np.dot(self.out_coeffs, self.stacked_A)
         masked_contf = masked_modelf - masked_nebularf
 
-        self.model_spectra_arr[:] = full_temp_arr[:]
-        del full_temp_arr
-
-        # Reset the forward model array
-        self.stacked_A[self.temp_offset :].fill(0.0)
-
-        # Reconstruct the full flattened arrays without the fit mask
-        full_modelf = np.zeros_like(self.MB.scif)
-        full_modelf[self.MB.fit_mask] = masked_modelf
-
-        full_nebularf = np.zeros_like(self.MB.scif)
-        full_nebularf[self.MB.fit_mask] = masked_nebularf
-
-        full_contf = np.zeros_like(self.MB.scif)
-        full_contf[self.MB.fit_mask] = masked_contf
-
-        # Create the FITS file
-        stacked_hdul = fits.HDUList(fits.PrimaryHDU())
-
-        for ib, shape in enumerate(self.MB.shapes):
-
-            slice_beam = self.MB.idf == ib
-
-            hdus = [
-                fits.ImageHDU(data=self.MB.scif[slice_beam].reshape(shape), name="SCI"),
-                fits.ImageHDU(
-                    data=self.MB.weightf[slice_beam].reshape(shape), name="WHT"
-                ),
-                fits.ImageHDU(
-                    data=self.MB.ivarf[slice_beam].reshape(shape), name="IVAR"
-                ),
-                fits.ImageHDU(
-                    data=self.MB.fit_mask[slice_beam].reshape(shape) * 1.0,
-                    name="MASK",
-                ),
-                fits.ImageHDU(
-                    data=full_modelf[slice_beam].reshape(shape), name="MODEL"
-                ),
-                fits.ImageHDU(data=full_contf[slice_beam].reshape(shape), name="CONT"),
-                fits.ImageHDU(
-                    data=full_nebularf[slice_beam].reshape(shape), name="NEB"
-                ),
-            ]
-            for h in hdus:
-                k = f"{self.MB.beams[ib].grism.pupil}-{self.MB.beams[ib].grism.filter}"
-                h.header["EXTVER"] = ib
-                h.header["RA"] = (self.ra, "Right ascension")
-                h.header["DEC"] = (self.dec, "Declination")
-                h.header["GRISM"] = (k.split("-")[0], "Grism")
-                h.header["CONF"] = (
-                    self.MB.beams[0].beam.conf.conf_file,
-                    "Configuration file",
-                )
-                h.header["REDSHIFT"] = (self.obj_z, "Redshift used")
-                h.header["CHI2"] = (self.best_chi2, "Chi^2 statistic")
-                h.header["DOF"] = (
-                    self.MB.DoF,
-                    "Degrees of freedom (active pixels)",
-                )
-                h.header["NTEMP"] = (
-                    self.best_unique_temp,
-                    "Number of unique templates",
-                )
-                h.header["CHI2NU"] = (self.chi2nu, "Reduced chi^2 statistic")
-                h.header = self.add_sed_info(h.header)
-            stacked_hdul.extend(hdus)
-
-        stacked_hdul.writeto(out_path, output_verify="silentfix", overwrite=True)
-        return out_path
+        return self.data_model.save_model_products(
+            out_path=out_path,
+            full_model=masked_modelf,
+            cont_model=masked_contf,
+            neb_model=masked_nebularf,
+            fit_meta=self._fit_summary_meta(),
+            extra_header_items=self._sed_header_items(),
+        )
 
     def gen_line_maps(
         self,
         use_lines: ArrayLike = CLOUDY_LINE_MAP,
-        pline: dict | None = None,
+        pline: dict[str, Any] | None = None,
         out_dir: PathLike | None = None,
         save_png: bool = True,
         cpu_count: int = -1,
         memmap: bool = False,
+        **backend_kwargs: Any,
     ) -> Path | None:
         """
         Generate drizzled 2D emission-line maps from the best-fit model.
 
         Parameters
         ----------
-        use_lines : ArrayLike, optional
-            Sequence of emission-line dictionaries containing ``"cloudy"``,
-            ``"grizli"``, and ``"wave"`` keys. Defaults to ``CLOUDY_LINE_MAP``.
-        pline : dict | None, optional
-            Drizzle parameters passed to `grizli.multifit.drizzle_to_wavelength`
-            (e.g. ``{"pixscale": 0.03, "pixfrac": 0.8, "size": 5, "kernel": "lanczos3"}``).
-            If ``None`` (default), uses ``self.pline`` (or ``DEFAULT_PLINE``).
-        out_dir : PathLike | None, optional
-            Output directory for the ``*.line.fits`` and PNG files. If ``None``
-            (default), uses ``self.multireg_out_dir``.
+        use_lines : array_like of dict, optional
+            A sequence of emission-line dictionaries containing
+            ``"cloudy"``, ``"grizli"``, and ``"wave"`` keys. Defaults to
+            ``CLOUDY_LINE_MAP``.
+        pline : dict, optional
+            Drizzle parameters passed to the backend (e.g.
+            ``{"pixscale": 0.03, "pixfrac": 0.8, "kernel": "lanczos3"}``).
+            If ``None`` (default), uses ``self.pline`` (or
+            ``DEFAULT_PLINE``).
+        out_dir : PathLike, optional
+            The output directory for the ``*.line.fits`` and PNG files. If
+            ``None`` (default), uses ``self.multireg_out_dir``.
         save_png : bool, optional
-            Whether to render a summary PNG figure using
-            `grizli.fitting.show_drizzled_lines`, by default ``True``.
+            Whether to render a summary PNG figure (if supported by the
+            backend), by default ``True``.
         cpu_count : int, optional
-            Number of worker processes if the pool is not already active,
-            by default ``-1``.
+            The number of worker threads for forward modelling, by default
+            ``-1`` (all available).
         memmap : bool, optional
-            Whether to use a memory-mapped array for ``stacked_A``, by
-            default ``False``.
+            Whether to use a memory-mapped fallback buffer, by default
+            ``False``.
+        **backend_kwargs : dict
+            Additional keyword arguments forwarded to
+            ``self.data_model.save_line_maps``.
 
         Returns
         -------
-        Path | None
-            Path to the generated ``*.line.fits`` file, or ``None`` if no lines
-            fell within the grism wavelength coverage.
+        Path or None
+            The path to the generated ``*.line.fits`` file, or ``None`` if
+            no lines fell within the grism wavelength coverage.
         """
-        self._ensure_forward_model_ready(cpu_count=cpu_count, memmap=memmap)
+        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
-        eff_pline = (
+        eff_pline = dict(
             pline if pline is not None else getattr(self, "pline", DEFAULT_PLINE)
         )
         target_dir = (
@@ -1476,939 +1724,122 @@ class MultiRegionFit:
         )
         target_dir.mkdir(exist_ok=True, parents=True)
 
-        fwd_model_fn = partial(
-            worker_forward_model,
-            spec_wavs=self.spec_wavs,
-            temp_offset=self.temp_offset,
-            memmap=memmap,
+        _, masked_modelf = self._evaluate_best_fit_models(
+            cpu_count=eff_cpu_count, memmap=memmap
         )
+        self._get_spectra_for_seeds(self.best_model_seeds, self.best_id_shifts)
 
-        line_hdu = None
-        saved_lines = []
-        self.stacked_A[self.temp_offset :].fill(0.0)
+        tmpl_coeffs = self.out_coeffs[self.temp_offset :]
+        tmpl_errs = self.coeffs_errs[self.temp_offset :]
+        nz_tmpl = (tmpl_coeffs != 0.0).reshape(self.n_regions, self._n_spec_per_region)
 
-        self.template_sampler.gen_all_spectra_from_seeds(
-            model_seeds=self.best_model_seeds,
-            extra_region_idxs=self.best_id_shifts,
-            n_extra_samples=self.n_shifted_samples,
-            shared_memory_manger=self.smm,
-            shared_memory_name=self.shm_model_spectra.name,
-            shared_memory_shape=self.model_spectra_arr.shape,
-        )
-        self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-
-        masked_modelf = np.dot(
-            self.out_coeffs[self.temp_offset :],
-            self.stacked_A[self.temp_offset :],
-        )
-        full_modelf = np.zeros_like(self.MB.scif)
-        full_modelf[self.MB.fit_mask] = masked_modelf
-
-        self.stacked_A[self.temp_offset :].fill(0.0)
-
-        for l_i, l_v in tqdm(
-            enumerate(use_lines),
+        evaluated_lines: list[LineModelData] = []
+        for l_v in tqdm(
+            use_lines,
             desc="Generating emission line maps",
             total=len(use_lines),
         ):
-            if not check_coverage(l_v["wave"] * (1 + self.obj_z)):
+            if not check_coverage(l_v["wave"] * (1.0 + self.obj_z)):
                 continue
 
             self.template_sampler.gen_emline_spectra(emline=l_v["cloudy"])
-            self.model_spectra_arr[:].fill(0.0)
-            self.model_spectra_arr[:] = (
-                self.template_sampler.model_emline_spectra.reshape(
-                    self.model_spectra_arr.shape
+            emline_spectra = np.asarray(
+                self.template_sampler.model_emline_spectra, dtype=float_dtype
+            ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
+
+            if self._supports_sparse_csc:
+                X_line, _, ok_line = self.data_model.build_weighted_csc(
+                    emline_spectra,
+                    keep_mask=nz_tmpl,
+                    cpu_count=eff_cpu_count,
+                    weight_by_sivar=False,
+                    normalise_cols=False,
+                    include_nuisance=False,
                 )
-            )
-            self.process_pool.starmap(fwd_model_fn, enumerate(self.regions_seg_ids))
-
-            # Nebular without background fitting
-            masked_nebularf = np.dot(
-                self.out_coeffs[self.temp_offset :],
-                self.stacked_A[self.temp_offset :],
-            )
-            line_sn = np.nansum(masked_nebularf) / np.sqrt(
-                np.nansum(
-                    np.dot(
-                        self.coeffs_errs[self.temp_offset :],
-                        self.stacked_A[self.temp_offset :],
-                    )
-                    ** 2
+                masked_nebularf = np.asarray(
+                    X_line @ tmpl_coeffs[ok_line], dtype=float_dtype
                 )
-            )
-            masked_contf = masked_modelf.copy() - masked_nebularf
-
-            # Reset the forward model array
-            self.stacked_A[self.temp_offset :].fill(0.0)
-
-            full_nebularf = np.zeros_like(self.MB.scif)
-            full_nebularf[self.MB.fit_mask] = masked_nebularf
-
-            full_contf = np.zeros_like(self.MB.scif)
-            full_contf[self.MB.fit_mask] = masked_contf
-
-            add_hdu = None
-            for continuum_temp in [True, False]:
-                for ib, shape in enumerate(self.MB.shapes):
-                    slice_beam = self.MB.idf == ib
-                    self.MB.beams[ib].beam.model = (
-                        full_contf if continuum_temp else full_nebularf
-                    )[slice_beam].reshape(shape)
-
-                hdu = drizzle_to_wavelength(
-                    self.MB.beams,
-                    ra=self.ra,
-                    dec=self.dec,
-                    wave=l_v["wave"] * (1 + self.obj_z),
-                    fcontam=self.MB.fcontam,
-                    **eff_pline,
-                )
-
-                hdu[0].header["REDSHIFT"] = (self.obj_z, "Redshift used")
-                hdu[0].header["CHI2"] = (self.best_chi2, "Chi^2 statistic")
-                hdu[0].header["DOF"] = (
-                    self.MB.DoF,
-                    "Degrees of freedom (active pixels)",
-                )
-                hdu[0].header["NTEMP"] = (
-                    self.best_unique_temp,
-                    "Number of unique templates",
-                )
-                hdu[0].header["CHI2NU"] = (self.chi2nu, "Reduced chi^2 statistic")
-                hdu[0].header = self.add_sed_info(hdu[0].header)
-                for e in [-4, -3, -2, -1]:
-                    hdu[e].header["EXTVER"] = l_v["grizli"]
-                    hdu[e].header["REDSHIFT"] = (self.obj_z, "Redshift used")
-                    hdu[e].header["RESTWAVE"] = (
-                        l_v["wave"],
-                        "Line rest wavelength",
-                    )
-
-                if add_hdu is None:
-                    add_hdu = hdu
-                else:
-                    hdu[-3].header["EXTNAME"] = "MODEL"
-                    add_hdu.append(hdu[-3])
-                    line_flux_i = np.nansum(hdu[-3].data) * 1e-17
-                    line_err_i = line_flux_i / line_sn
-
-            saved_lines.append(l_v["grizli"])
-
-            if line_hdu is None:
-                line_hdu = add_hdu
-                line_hdu[0].header["NUMLINES"] = (
-                    1,
-                    "Number of lines in this file",
-                )
+                err_proj = np.asarray(X_line @ tmpl_errs[ok_line], dtype=float_dtype)
             else:
-                line_hdu.extend(add_hdu[-5:])
-                line_hdu[0].header["NUMLINES"] += 1
+                stacked_A = self._stacked_A
+                self.data_model.forward_model(
+                    emline_spectra,
+                    out=stacked_A[self.temp_offset :],
+                    cpu_count=eff_cpu_count,
+                )
+                masked_nebularf = np.dot(tmpl_coeffs, stacked_A[self.temp_offset :])
+                err_proj = np.dot(tmpl_errs, stacked_A[self.temp_offset :])
 
-                # Make sure DSCI extension is filled. Can be empty for
-                # lines at the edge of the grism throughput
-                for f_i in range(hdu[0].header["NDFILT"]):
-                    filt_i = hdu[0].header["DFILT{0:02d}".format(f_i + 1)]
-                    if hdu["DWHT", filt_i].data.max() != 0:
-                        line_hdu["DSCI", filt_i] = hdu["DSCI", filt_i]
-                        line_hdu["DWHT", filt_i] = hdu["DWHT", filt_i]
-
-            li = line_hdu[0].header["NUMLINES"]
-            line_hdu[0].header["LINE{0:03d}".format(li)] = l_v["grizli"]
-            line_hdu[0].header["FLUX{0:03d}".format(li)] = (
-                line_flux_i,
-                "Line flux, erg/s/cm2",
+            var_sum = float(np.nansum(err_proj**2))
+            line_sn = (
+                float(np.nansum(masked_nebularf)) / np.sqrt(var_sum)
+                if var_sum > 0.0
+                else 0.0
             )
-            line_hdu[0].header["ERR{0:03d}".format(li)] = (
-                line_err_i,
-                "Line flux err, erg/s/cm2",
+            masked_contf = masked_modelf - masked_nebularf
+
+            evaluated_lines.append(
+                LineModelData(
+                    name=str(l_v["grizli"]),
+                    rest_wave=float(l_v["wave"]),
+                    cont_model=masked_contf,
+                    neb_model=masked_nebularf,
+                    line_sn=line_sn,
+                )
             )
 
-        if line_hdu is None:
-            return None
-
-        line_hdu[0].header["HASLINES"] = (
-            " ".join(saved_lines),
-            "Lines in this file",
+        return self.data_model.save_line_maps(
+            out_dir=target_dir,
+            lines=evaluated_lines,
+            fit_meta=self._fit_summary_meta(),
+            extra_header_items=self._sed_header_items(),
+            save_png=save_png,
+            pline=eff_pline,
+            **backend_kwargs,
         )
 
-        line_wcs = WCS(line_hdu[1].header)
-        segm = self.MB.drizzle_segmentation(wcsobj=line_wcs)
-        seg_hdu = fits.ImageHDU(data=segm.astype(np.int32), name="SEG")
-        line_hdu.insert(1, seg_hdu)
+    # ---------------------------------------------------------------------
+    # Lifecycle management
+    # ---------------------------------------------------------------------
 
-        pixscale = eff_pline.get("pixscale", 0.06)
-        line_fits_path = (
-            target_dir
-            / f"regions_{self.obj_id:05d}_z_{self.obj_z}_{pixscale}arcsec.line.fits"
-        )
-        line_hdu.writeto(line_fits_path, output_verify="silentfix", overwrite=True)
+    def close(self) -> None:
+        """
+        Release sampler pools, backend pools, and temporary memmap files.
 
-        if save_png and "DSCI" in line_hdu:
-            from grizli.fitting import show_drizzled_lines
+        Ensure that all of these are cleanly destroyed when closing this
+        class.
+        """
+        sampler = getattr(self, "template_sampler", None)
+        if sampler is not None:
+            sampler.close()
+            self.template_sampler = None
 
-            s = 4.0e-19 / np.max([beam.beam.total_flux for beam in self.MB.beams])
-            s = np.clip(s, 0.25, 4)
-            s /= (pixscale / 0.1) ** 2
+        backend = getattr(self, "data_model", None)
+        if backend is not None:
+            backend.close()
 
-            scale_linemap = 1
-            if scale_linemap < 0:
-                s = -1
-            dscale = 1.0 / 4
+        self._stacked_A = None
+        memmap_path = getattr(self, "_memmap_path", None)
+        if memmap_path is not None and memmap_path.is_file():
+            try:
+                memmap_path.unlink()
+            except OSError:
+                pass
+            self._memmap_path = None
 
-            fig = show_drizzled_lines(
-                line_hdu,
-                size_arcsec=1.6,
-                cmap="plasma_r",
-                scale=s * scale_linemap,
-                dscale=s * dscale * scale_linemap,
-                full_line_list=[
-                    "Lya",
-                    "OII",
-                    "Hb",
-                    "OIII-5007",
-                    "Ha",
-                    "SII",
-                    "SIII-9068",
-                    "SIII-9531",
-                ],
-            )
-            fig.savefig(
-                target_dir
-                / f"regions_{self.obj_id:05d}_z_{self.obj_z}_{pixscale}arcsec.line.png"
-            )
-
-        return line_fits_path
-
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __del__(self):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __del__(self) -> None:
         """
         Ensure that all attributes are correctly destroyed.
         """
-
-        if hasattr(self, "template_sampler") and self.template_sampler is not None:
-            self.template_sampler.close()
-            del self.template_sampler
-
-        if hasattr(self, "_process_pool"):
-            self._process_pool.close()
-            self._process_pool.terminate()
-            del self._process_pool
-
-        if hasattr(self, "smm") and self.smm is not None:
-            self.smm.shutdown()
-            del self.smm
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.__del__()
-
-    def precompute_sparse_trace_structures(self):
-        """
-        Instantaneous pre-computation (< 0.1s total).
-        Pre-computes 1D resampling matrices R and pre-extracts active region pixels.
-        """
-        W = len(self.spec_wavs)
-        self.worker_resample_R = []
-        self.worker_sparse_pixels = {}
-
-        # 1. Pre-compute 1D Resampling Matrix R per beam
-        from grizli.utils_numba.interp import interp_conserve_c
-
-        for beam in self.MB.beams:
-            lam_beam = beam.beam.lam_beam
-            L = len(lam_beam)
-            R = np.zeros((L, W), dtype=float_dtype)
-            so = np.argsort(lam_beam)
-
-            for w in range(W):
-                unit_spec = np.zeros(W, dtype=float_dtype)
-                unit_spec[w] = 1.0
-                res = np.zeros(L, dtype=float_dtype)
-                # 1. Pre-compute 1D Resampling Matrix R per beam (use integrate=0 for flux density)
-                res[so] = interp_conserve_c(
-                    lam_beam[so],
-                    self.spec_wavs,
-                    unit_spec,
-                    integrate=0,
-                    left=0,
-                    right=0,
-                )
-                R[:, w] = res.astype(float_dtype)
-
-            self.worker_resample_R.append(R)
-
-        # 2. Pre-extract active non-zero pixels per region & beam
-        for seg_idx, seg_id in enumerate(self.regions_seg_ids):
-            for beam_idx, beam in enumerate(self.MB.beams):
-                thumb = beam.beam.direct
-                seg_map = beam.regions_seg_map
-                x0 = beam.beam.x0
-
-                # Match valid bounds
-                j_indices, i_indices = np.where((seg_map == seg_id) & (thumb != 0.0))
-
-                if len(j_indices) == 0:
-                    self.worker_sparse_pixels[(seg_idx, beam_idx)] = (
-                        np.array([], dtype=float_dtype),
-                        np.array([], dtype=np.int64),
-                        np.array([], dtype=np.int64),
-                    )
-                    continue
-
-                fluxes = thumb[j_indices, i_indices].astype(float_dtype)
-
-                # FIX 1B: Normalize direct image profile to conserve flux
-                total_flux = np.sum(fluxes)
-                if total_flux > 0:
-                    fluxes /= total_flux
-
-                y_offs = (j_indices - x0[0]).astype(np.int64)
-                x_offs = (i_indices - x0[1]).astype(np.int64)
-
-                self.worker_sparse_pixels[(seg_idx, beam_idx)] = (
-                    fluxes,
-                    y_offs,
-                    x_offs,
-                )
-
-    def initialise_process_pool(self, cpu_count: int):
-        """
-        Initialise worker pool passing ultra-lightweight static trace metadata.
-        """
-        self.precompute_sparse_trace_structures()
-
-        # Compute column bounds for stacked_A
-        beam_offsets = []
-        col_idx = 0
-        for beam in self.MB.beams:
-            n_fit = int(np.sum(beam.fit_mask))
-            beam_offsets.append((col_idx, col_idx + n_fit))
-            col_idx += n_fit
-
-        self._process_pool = multiprocessing.Pool(
-            processes=cpu_count,
-            initializer=init_forward_model,
-            initargs=(
-                self.shm_model_spectra.name,
-                self.model_spectra_arr.shape,
-                self.shm_stacked_A.name,
-                self.stacked_A.shape,
-                self.worker_resample_R,
-                self.worker_sparse_pixels,
-                beam_offsets,
-                self.MB,
-            ),
-        )
-
-    # def precompute_dispersion_matrices(self, tol: float = 1e-12) -> dict:
-    #     """
-    #     Pre-compute active-pixel sliced linear dispersion matrix operators
-    #     for all (seg_idx, beam_idx) pairs.
-    #     """
-    #     dispersion_matrices = {}
-    #     W = len(self.spec_wavs)
-
-    #     log_with_offset("Pre-computing matrix dispersion operators (Option A)...")
-
-    #     for seg_idx, seg_id in enumerate(self.regions_seg_ids):
-    #         for beam_idx, beam in enumerate(self.MB.beams):
-    #             # Masked direct thumbnail for this region and beam
-    #             masked_thumb = beam.beam.direct * (beam.regions_seg_map == seg_id)
-    #             fit_mask = beam.fit_mask
-    #             P_mask = int(np.sum(fit_mask))
-
-    #             if P_mask == 0 or np.sum(masked_thumb) == 0:
-    #                 dispersion_matrices[(seg_idx, beam_idx)] = (
-    #                     np.zeros((0, W), dtype=float_dtype),
-    #                     np.array([], dtype=int),
-    #                 )
-    #                 continue
-
-    #             D_full = np.zeros((P_mask, W), dtype=float_dtype)
-
-    #             # Measure response for each wavelength channel impulse
-    #             for w in range(W):
-    #                 delta_spec = np.zeros((2, W), dtype=float_dtype)
-    #                 delta_spec[0, :] = self.spec_wavs
-    #                 delta_spec[1, w] = 1.0
-
-    #                 disp_model = beam.beam.compute_model(
-    #                     spectrum_1d=delta_spec,
-    #                     thumb=masked_thumb,
-    #                     in_place=False,
-    #                     is_cgs=True,
-    #                 )[fit_mask]
-
-    #                 D_full[:, w] = disp_model.astype(float_dtype)
-
-    #             # Active-Pixel Slicing: isolate rows receiving non-zero dispersed light
-    #             active_mask = np.sum(np.abs(D_full), axis=1) > tol
-    #             active_indices = np.where(active_mask)[0]
-
-    #             if len(active_indices) == 0:
-    #                 D_sliced = np.zeros((0, W), dtype=float_dtype)
-    #             else:
-    #                 D_sliced = D_full[active_indices, :]
-
-    #             dispersion_matrices[(seg_idx, beam_idx)] = (D_sliced, active_indices)
-
-    #     return dispersion_matrices
-
-    # def initialise_process_pool(self, cpu_count: int):
-    #     """
-    #     Initialise a pool of processes.
-
-    #     This is stored as a class attribute, to reduce the overhead of
-    #     creating this each time it is needed.
-
-    #     Parameters
-    #     ----------
-    #     cpu_count : int
-    #         The number of processes to create.
-    #     """
-    #     # Precompute column slice bounds for each beam in stacked_A
-    #     beam_offsets = []
-    #     col_idx = 0
-    #     for beam in self.MB.beams:
-    #         n_fit = int(np.sum(beam.fit_mask))
-    #         beam_offsets.append((col_idx, col_idx + n_fit))
-    #         col_idx += n_fit
-
-    #     # Compute dispersion operators for Option (A)
-    #     dispersion_matrices = self.precompute_dispersion_matrices()
-
-    #     self._process_pool = multiprocessing.Pool(
-    #         processes=cpu_count,
-    #         initializer=init_forward_model,
-    #         initargs=(
-    #             self.shm_model_spectra.name,
-    #             self.model_spectra_arr.shape,
-    #             self.shm_stacked_A.name,
-    #             self.stacked_A.shape,
-    #             dispersion_matrices,
-    #             beam_offsets,
-    #         ),
-    #     )
-
-    @property
-    def process_pool(self) -> multiprocessing.pool.Pool():
-        """The pool of workers for all multiprocessing (`~multiprocessing.Pool`, read-only)."""
-        return self._process_pool
-
-    @process_pool.setter
-    def process_pool(self, value: None = None):  # numpydoc ignore=GL08
-        raise AttributeError(
-            "`self.process_pool` cannot be set directly. Initialise this "
-            "attribute using `self.initialise_process_pool(cpu_count)` instead."
-        )
-
-    def initialise_shared_memory(self, n_spec_per_region: int, memmap: bool = False):
-        """
-        Initialise the shared memory arrays for multiprocessing.
-
-        Currently constructs one array for the sampled spectra, and one
-        to hold the dispersed spectra and any polynomial or background
-        templates.
-
-        Parameters
-        ----------
-        n_spec_per_region : int
-            The number of template spectra that will be used per region.
-        memmap : bool, optional
-            If ``True``, the forward-modelled spectra will be placed in
-            an array stored in a binary file on disk using `numpy.memmap`.
-            By default ``False``, as this is much slower to access than
-            arrays stored in RAM, but can be used to work around
-            out of memory errors.
-
-        Raises
-        ------
-        MemoryError
-            If the amount of memory requested exceeds the current amount available.
-        """
-
-        if self.smm is None:
-            self.smm = SharedMemoryManager()
-            self.smm.start()
-
-        # Initialise the shared memory for the sampled spectra
-        model_spectra_arr_shape = (
-            len(self.regions_seg_ids),
-            n_spec_per_region,
-            len(self.spec_wavs),
-        )
-
-        # This is the large array of models. Each row corresponds to a
-        # (probably) unique template, forward-modelled across all beams,
-        # and flattened.
-        stacked_A_shape = (
-            self.temp_offset + n_spec_per_region * self.n_regions,
-            self.MB.Nmask,
-        )
-
-        if not memmap:
-            # Check that there is enough free memory before trying to allocate it
-            import psutil
-
-            total_req = (
-                np.prod(model_spectra_arr_shape) + np.prod(stacked_A_shape)
-            ) * np.dtype(float_dtype).itemsize
-            total_avail = psutil.virtual_memory().available
-
-            if total_req > total_avail:
-                raise MemoryError(
-                    "The required memory would exceed the amount available. "
-                    "Try passing `memmap=True`, or reducing the number of "
-                    "samples and regions."
-                )
-
-        self.shm_model_spectra = self.smm.SharedMemory(
-            size=np.dtype(float_dtype).itemsize * np.prod(model_spectra_arr_shape),
-        )
-        self.model_spectra_arr = np.ndarray(
-            model_spectra_arr_shape,
-            dtype=float_dtype,
-            buffer=self.shm_model_spectra.buf,
-        )
-
-        # Ensure the array is blank on first run
-        self.model_spectra_arr.fill(0.0)
-
-        if memmap:
-            self.stacked_A = np.memmap(
-                self.temp_dir / "memmap_stacked_A.dat",
-                dtype=float_dtype,
-                mode="w+",
-                shape=stacked_A_shape,
-            )
-        else:
-            self.shm_stacked_A = self.smm.SharedMemory(
-                size=np.dtype(float_dtype).itemsize * np.prod(stacked_A_shape)
-            )
-            self.stacked_A = np.ndarray(
-                stacked_A_shape,
-                dtype=float_dtype,
-                buffer=self.shm_stacked_A.buf,
-            )
-
-        self.stacked_A.fill(0.0)
-
-
-# def init_forward_model(
-#     shared_model_spectra_name: str,
-#     shared_model_spectra_shape: tuple[int, ...],
-#     shared_temp_arr_name: str,
-#     shared_temp_arr_shape: tuple[int, ...],
-#     shared_direct_masked_name: str,
-#     shared_direct_masked_offsets: dict,
-#     spec_wavs: np.ndarray,
-#     beams: MultiBeam | None = None,
-# ):
-#     """
-#     Initialize worker globals once per process to eliminate inner-loop allocations.
-#     """
-#     global shm_model_spectra, shared_model_spectra
-#     shm_model_spectra = shared_memory.SharedMemory(
-#         name=shared_model_spectra_name, create=False
-#     )
-#     shared_model_spectra = np.ndarray(
-#         shared_model_spectra_shape, dtype=float_dtype, buffer=shm_model_spectra.buf
-#     )
-
-#     global shm_temp_arr, shared_temp_arr
-#     shm_temp_arr = shared_memory.SharedMemory(name=shared_temp_arr_name, create=False)
-#     shared_temp_arr = np.ndarray(
-#         shared_temp_arr_shape, dtype=float_dtype, buffer=shm_temp_arr.buf
-#     )
-
-# # Attach to shared memory for direct image thumbnails and KEEP IT ALIVE
-#     global shm_direct_masked, shared_direct_masked_flat
-#     shm_direct_masked = shared_memory.SharedMemory(
-#         name=shared_direct_masked_name, create=False
-#     )
-#     shared_direct_masked_flat = np.ndarray(
-#         (shm_direct_masked.size // np.dtype(float_dtype).itemsize,),
-#         dtype=float_dtype,
-#         buffer=shm_direct_masked.buf,
-#     )
-
-#     if beams is not None:
-#         global multibeam_object
-#         multibeam_object = deepcopy(beams)
-
-#         # OPTIMISATION 1: Pre-create 2D view headers once per worker process.
-#         # This replaces dict lookups and .reshape() calls inside the loop.
-#         global WORKER_DIRECT_VIEWS
-#         WORKER_DIRECT_VIEWS = []
-#         n_regions = shared_model_spectra_shape[0]
-
-#         for seg_idx in range(n_regions):
-#             beam_views = []
-#             for beam_idx in range(len(multibeam_object.beams)):
-#                 start, stop, shape = shared_direct_masked_offsets[(seg_idx, beam_idx)]
-#                 view_2d = shared_direct_masked_flat[start:stop].reshape(shape)
-#                 beam_views.append(view_2d)
-#             WORKER_DIRECT_VIEWS.append(beam_views)
-
-#         # OPTIMISATION 2: Pre-compute column slice bounds for each beam's active fit_mask
-#         # to avoid np.hstack allocation inside the loop.
-#         global BEAM_FIT_OFFSETS
-#         BEAM_FIT_OFFSETS = []
-#         col_idx = 0
-#         for beam in multibeam_object.beams:
-#             n_fit = int(np.sum(beam.fit_mask))
-#             BEAM_FIT_OFFSETS.append((col_idx, col_idx + n_fit))
-#             col_idx += n_fit
-
-#     # OPTIMISATION 3: Pre-allocate 2D wavelength/flux buffer once per worker
-#     global WORKER_TEMP_RESAMP
-#     WORKER_TEMP_RESAMP = np.zeros((2, len(spec_wavs)), dtype=float_dtype)
-#     WORKER_TEMP_RESAMP[0, :] = spec_wavs
-
-# def init_forward_model(
-#     shared_model_spectra_name: str,
-#     shared_model_spectra_shape: tuple[int, ...],
-#     shared_temp_arr_name: str,
-#     shared_temp_arr_shape: tuple[int, ...],
-#     dispersion_matrices_dict: dict,
-#     beam_offsets: list[tuple[int, int]],
-# ):
-#     """
-#     Initialize worker globals once per process for matrix-based dispersion.
-#     """
-#     global shm_model_spectra, shared_model_spectra
-#     shm_model_spectra = shared_memory.SharedMemory(
-#         name=shared_model_spectra_name, create=False
-#     )
-#     shared_model_spectra = np.ndarray(
-#         shared_model_spectra_shape, dtype=float_dtype, buffer=shm_model_spectra.buf
-#     )
-
-#     global shm_temp_arr, shared_temp_arr
-#     shm_temp_arr = shared_memory.SharedMemory(name=shared_temp_arr_name, create=False)
-#     shared_temp_arr = np.ndarray(
-#         shared_temp_arr_shape, dtype=float_dtype, buffer=shm_temp_arr.buf
-#     )
-
-#     global WORKER_DISPERSION_MATRICES, WORKER_BEAM_OFFSETS
-#     WORKER_DISPERSION_MATRICES = dispersion_matrices_dict
-#     WORKER_BEAM_OFFSETS = beam_offsets
-
-
-# def worker_forward_model(
-#     seg_idx: int,
-#     seg_id: int,
-#     spec_wavs: np.ndarray[float],
-#     temp_offset: int = 0,
-#     memmap: bool = False,
-# ):
-#     """
-#     Forward model with zero per-sample array allocations.
-#     """
-
-#     try:
-#         # Instant O(1) list access to pre-cached 2D view headers
-#         direct_masked = WORKER_DIRECT_VIEWS[seg_idx]
-
-#         # print (np.nansum(direct_masked[0]), flush=True)
-#         # print (len(direct_masked), flush=True)
-#         row_offset = (shared_model_spectra[seg_idx].shape[0] * seg_idx) + temp_offset
-
-#         # print (seg_idx, seg_id, flush=True)
-
-#         for sample_i, temp_spec in enumerate(shared_model_spectra[seg_idx]):
-
-#             # print (sample_i, temp_spec)
-#             # Update row 1 in-place without re-allocating array
-#             WORKER_TEMP_RESAMP[1, :] = temp_spec
-#             row_idx = row_offset + sample_i
-
-#             # Compute each beam model and write directly into destination slices (no np.hstack)
-#             for beam, direct, (col_start, col_end) in zip(
-#                 multibeam_object.beams, direct_masked, BEAM_FIT_OFFSETS
-#             ):
-#                 model_sub = beam.compute_model(
-#                     spectrum_1d=WORKER_TEMP_RESAMP,
-#                     thumb=direct,
-#                     in_place=False,
-#                     is_cgs=True,
-#                 )[beam.fit_mask]
-
-#                 shared_temp_arr[row_idx, col_start:col_end] = model_sub
-
-#                 # print ("Added to shared_temp_arr", flush=True)
-
-#         if memmap:
-#             shared_temp_arr.flush()
-
-#     except Exception as e:
-#         print(f"\n[ERROR in worker seg_idx={seg_idx}, seg_id={seg_id}]: {e}", file=sys.stderr)
-#         traceback.print_exc(file=sys.stderr)
-#         sys.stderr.flush()
-
-#         raise e
-
-# def worker_forward_model(
-#     seg_idx: int,
-#     seg_id: int,
-#     spec_wavs: np.ndarray,
-#     temp_offset: int = 0,
-#     memmap: bool = False,
-# ):
-#     """
-#     Forward model using pre-computed BLAS matrix multiplication (Option A).
-#     """
-#     try:
-#         # Batch of spectra for this region: shape (n_samples, n_wavs)
-#         region_spectra = shared_model_spectra[seg_idx]
-#         n_samples = region_spectra.shape[0]
-#         row_offset = (n_samples * seg_idx) + temp_offset
-
-#         for beam_idx, (col_start, col_end) in enumerate(WORKER_BEAM_OFFSETS):
-#             D_sliced, active_indices = WORKER_DISPERSION_MATRICES[(seg_idx, beam_idx)]
-
-#             if D_sliced.shape[0] == 0:
-#                 continue
-
-#             # Matrix Multiplication: (n_samples, W) @ (W, P_active) -> (n_samples, P_active)
-#             # Replaces inner sample loops, 1D resampling, and 2D Numba dispersion
-#             model_batch = region_spectra @ D_sliced.T
-
-#             # Scatter matrix output directly to target slice in shared memory
-#             target_cols = col_start + active_indices
-#             shared_temp_arr[
-#                 row_offset : row_offset + n_samples, target_cols
-#             ] = model_batch
-
-#         if memmap:
-#             shared_temp_arr.flush()
-
-#     except Exception as e:
-#         print(f"\n[ERROR in worker seg_idx={seg_idx}, seg_id={seg_id}]: {e}", file=sys.stderr)
-#         traceback.print_exc(file=sys.stderr)
-#         sys.stderr.flush()
-#         raise e
-
-
-from numba import jit
-
-# =====================================================================
-# FAST NUMBA DISPERSION KERNEL (1D Flattened Sparse Input)
-# =====================================================================
-# @jit(nopython=True, fastmath=True, cache=True)
-# def disperse_sparse_kernel(
-#     spec_resampled,    # 1D resampled spectrum on trace grid (length L)
-#     flat_pixels,       # 1D array of non-zero flux values for this segment
-#     y_offsets,         # 1D array of y-coordinates relative to origin
-#     x_offsets,         # 1D array of x-coordinates relative to origin
-#     flat_index,        # Trace base indices
-#     yfrac_beam,        # Fractional trace offsets
-#     sens_beam,         # Beam sensitivity
-#     shg_x,             # 2D output grid stride (width)
-#     nl,                # Total active mask size
-#     out_model          # Output buffer slice
-# ):
-#     """
-#     Direct sparse dispersion kernel. Operates strictly on non-zero pixels.
-#     """
-#     n_pix = len(flat_pixels)
-#     n_trace = len(flat_index)
-
-#     for p in range(n_pix):
-#         fl_ij = flat_pixels[p]
-#         j = y_offsets[p]
-#         i = x_offsets[p]
-
-#         for k in range(n_trace):
-#             ysk = sens_beam[k] * spec_resampled[k]
-#             if ysk == 0.0:
-#                 continue
-
-#             yfk = yfrac_beam[k]
-#             k0 = flat_index[k]
-#             scl_flk = ysk * fl_ij
-
-#             k1 = k0 + j * shg_x + i
-#             if 0 <= k1 < nl:
-#                 out_model[k1] += scl_flk * yfk
-
-#             k2 = k0 + (j - 1) * shg_x + i
-#             if 0 <= k2 < nl:
-#                 out_model[k2] += scl_flk * (1.0 - yfk)
-
-
-def init_forward_model(
-    shared_model_spectra_name: str,
-    shared_model_spectra_shape: tuple[int, ...],
-    shared_temp_arr_name: str,
-    shared_temp_arr_shape: tuple[int, ...],
-    resample_R_list: list,
-    sparse_pixels_dict: dict,
-    beam_offsets: list,
-    beams=None,
-):
-    """
-    Initialise worker globals once per process for sparse forward modelling.
-    """
-    global shm_model_spectra, shared_model_spectra
-    shm_model_spectra = shared_memory.SharedMemory(
-        name=shared_model_spectra_name, create=False
-    )
-    shared_model_spectra = np.ndarray(
-        shared_model_spectra_shape, dtype=float_dtype, buffer=shm_model_spectra.buf
-    )
-
-    global shm_temp_arr, shared_temp_arr
-    shm_temp_arr = shared_memory.SharedMemory(name=shared_temp_arr_name, create=False)
-    shared_temp_arr = np.ndarray(
-        shared_temp_arr_shape, dtype=float_dtype, buffer=shm_temp_arr.buf
-    )
-
-    global WORKER_R_LIST, WORKER_SPARSE_PIXELS, WORKER_BEAM_OFFSETS, WORKER_BEAM_METADATA
-    WORKER_R_LIST = resample_R_list
-    WORKER_SPARSE_PIXELS = sparse_pixels_dict
-    WORKER_BEAM_OFFSETS = beam_offsets
-
-    #     # Extract static trace parameters from MultiBeam
-    #     WORKER_BEAM_METADATA = []
-    #     if beams is not None:
-    #         for beam in beams.beams:
-    #             b = beam.beam
-    #             WORKER_BEAM_METADATA.append({
-    #                 "flat_index": b.flat_index.astype(np.int64),
-    #                 "yfrac_beam": b.yfrac_beam.astype(float_dtype),
-    #                 "sens_beam": b.sensitivity_beam.astype(float_dtype),
-    #                 "shg_x": int(b.sh_beam[1]),
-    #                 "nl": int(np.prod(b.sh_beam)),
-    #                 "fit_mask": beam.fit_mask,
-    #             })
-
-    WORKER_BEAM_METADATA = []
-    if beams is not None:
-        for beam in beams.beams:
-            b = beam.beam
-            WORKER_BEAM_METADATA.append(
-                {
-                    "flat_index": b.flat_index.astype(np.int64),
-                    "yfrac_beam": b.yfrac_beam.astype(float_dtype),
-                    "sens_beam": b.sensitivity_beam.astype(float_dtype),
-                    "cgs_factor": 1,  # Match grizli's is_cgs=True scaling
-                    "shg_x": int(b.sh_beam[1]),
-                    "nl": int(np.prod(b.sh_beam)),
-                    "fit_mask": beam.fit_mask,
-                }
-            )
-
-
-@jit(nopython=True, fastmath=True, cache=True)
-def disperse_sparse_kernel(
-    spec_resampled,
-    flat_pixels,
-    y_offsets,
-    x_offsets,
-    flat_index,
-    yfrac_beam,
-    sens_beam,
-    # dlam_beam,         # NEW: Delta lambda per pixel for integration
-    cgs_factor,  # NEW: CGS unit scaling (e.g., 1e-17)
-    shg_x,
-    nl,
-    out_model,
-):
-    """
-    Direct sparse dispersion kernel with strict flux conservation.
-    """
-    n_pix = len(flat_pixels)
-    n_trace = len(flat_index)
-
-    for p in range(n_pix):
-        fl_ij = flat_pixels[p]
-        j = y_offsets[p]
-        i = x_offsets[p]
-
-        for k in range(n_trace):
-            # FIX 1A & 1B: Multiply by dispersion (dlam_beam) and CGS factor
-            ysk = sens_beam[k] * spec_resampled[k] * cgs_factor
-            # ysk = sens_beam[k] * spec_resampled[k] * dlam_beam[k] * cgs_factor
-            if ysk == 0.0:
-                continue
-
-            yfk = yfrac_beam[k]
-            k0 = flat_index[k]
-            scl_flk = ysk * fl_ij
-
-            k1 = k0 + j * shg_x + i
-            if 0 <= k1 < nl:
-                out_model[k1] += scl_flk * yfk
-
-            k2 = k0 + (j - 1) * shg_x + i
-            if 0 <= k2 < nl:
-                out_model[k2] += scl_flk * (1.0 - yfk)
-
-
-def worker_forward_model(
-    seg_idx: int,
-    seg_id: int,
-    spec_wavs: np.ndarray,
-    temp_offset: int = 0,
-    memmap: bool = False,
-):
-    """
-    Zero-allocation sparse forward model.
-    """
-    try:
-        region_spectra = shared_model_spectra[seg_idx]
-        n_samples = region_spectra.shape[0]
-        row_offset = (n_samples * seg_idx) + temp_offset
-
-        for sample_i in range(n_samples):
-            temp_spec = region_spectra[sample_i]
-            row_idx = row_offset + sample_i
-
-            for beam_idx, (col_start, col_end) in enumerate(WORKER_BEAM_OFFSETS):
-                fluxes, y_offs, x_offs = WORKER_SPARSE_PIXELS[(seg_idx, beam_idx)]
-                if len(fluxes) == 0:
-                    continue
-
-                meta = WORKER_BEAM_METADATA[beam_idx]
-                R = WORKER_R_LIST[beam_idx]
-
-                # Fast 1D Matrix Resampling: (L_beam x W) @ (W,) -> (L_beam,)
-                spec_resampled = R @ temp_spec
-
-                # Allocate temporary 2D spectrum frame
-                full_model_2d = np.zeros(meta["nl"], dtype=float_dtype)
-
-                # Numba sparse dispersion kernel
-                disperse_sparse_kernel(
-                    spec_resampled,
-                    fluxes,
-                    y_offs,
-                    x_offs,
-                    meta["flat_index"],
-                    meta["yfrac_beam"],
-                    meta["sens_beam"],
-                    meta["cgs_factor"],
-                    meta["shg_x"],
-                    meta["nl"],
-                    full_model_2d,
-                )
-
-                # Write directly into active fit_mask slice
-                shared_temp_arr[row_idx, col_start:col_end] = full_model_2d[
-                    meta["fit_mask"]
-                ]
-
-        if memmap:
-            shared_temp_arr.flush()
-
-    except Exception as e:
-        print(
-            f"\n[ERROR in worker seg_idx={seg_idx}, seg_id={seg_id}]: {e}",
-            file=sys.stderr,
-        )
-        traceback.print_exc(file=sys.stderr)
-        sys.stderr.flush()
-        raise e
+        self.close()

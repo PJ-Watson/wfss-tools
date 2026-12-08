@@ -2,15 +2,25 @@
 Tools for performing NNLS optimisation.
 """
 
+import os
+
 import numba
 import numpy as np
 from numba import jit, njit
-from numpy.typing import ArrayLike
-from scipy import sparse
+from numpy.typing import ArrayLike, NDArray
+from scipy import sparse as sp
 
 from wfss_tools.grism import float_dtype
 
-__all__ = ["CDNNLS", "fnnls", "fennls", "test_nnls"]
+__all__ = [
+    "CDNNLS",
+    "fnnls",
+    "fennls",
+    "test_nnls",
+    "_nnls_gram_cd",
+    "_polish_active_set_gram",
+    "_solve_nnls",
+]
 
 try:
     import fnnlsEigen as fe
@@ -20,220 +30,228 @@ except:
     HAS_EIGEN = False
 
 
-def test_nnls(A, y, max_iter=1e3, tol=1e-6, method="gram-numba"):
-
-    match method:
-        case "gram":
-            return fnnls_gram(A.T @ A, A.T @ y, max_iter=max_iter, tol=tol)
-        case "gram-numba":
-            # 1. Pre-compute Gram Matrix and projection vector using multi-threaded BLAS (dgemm)
-            # stacked_Ax shape: (M, N), y shape: (M,)
-            G = A.T @ A
-            d = A.T @ y
-
-            # 2. Add slight Tikhonov regularization for numerical stability against co-linear templates
-            G.flat[:: A.shape[1] + 1] += 1e-8
-            return fnnls_gram_numba(G, d, max_iter=max_iter, tol=tol)
-
-
-@jit(nopython=True, fastmath=True, cache=True)
-def fnnls_gram_numba(
-    G: np.ndarray, d: np.ndarray, max_iter: int = 500, tol: float = 1e-6
-) -> np.ndarray:
+@jit(nopython=True, fastmath=True, nogil=True, cache=True)
+def _nnls_gram_cd(
+    G: NDArray[np.float64],
+    c: NDArray[np.float64],
+    max_iters: int = 2000,
+    tol: float = 1e-8,
+) -> tuple[NDArray[np.float64], int]:
     """
-    Zero-allocation, JIT-compiled Fast NNLS operating on Gram Matrix G = A^T @ A.
+    Solve normal-equation NNLS via active-set cyclic coordinate descent.
+
+    Minimises :math:`\\frac{1}{2} \\beta^T G \\beta - c^T \\beta` subject
+    to :math:`\\beta \\ge 0`.
 
     Parameters
     ----------
-    G : ndarray (N, N)
-        Gram matrix (A^T @ A).
-    d : ndarray (N,)
-        Match vector (A^T @ y).
-    max_iter : int
-        Maximum number of pivoting iterations.
-    tol : float
-        Optimality tolerance for Karush-Kuhn-Tucker (KKT) conditions.
+    G : ndarray of float, shape (p, p)
+        Symmetric positive semi-definite Gram matrix :math:`X^T X`.
+    c : ndarray of float, shape (p,)
+        Right-hand side projection vector :math:`X^T y`.
+    max_iters : int, optional
+        Maximum number of coordinate descent sweeps, by default ``2000``.
+    tol : float, optional
+        Convergence tolerance on the maximum coordinate update during
+        full KKT sweeps, by default ``1e-8``.
 
     Returns
     -------
-    c : ndarray (N,)
-        Non-negative coefficient vector.
+    beta : ndarray of float, shape (p,)
+        Non-negative solution vector.
+    it : int
+        Number of iterations executed.
     """
-    N = G.shape[0]
-    c = np.zeros(N, dtype=G.dtype)
-    w = d.copy()  # Gradient vector w = d - G @ c
+    p = len(c)
+    beta = np.zeros(p, dtype=np.float64)
+    grad = -c.copy()
+    active = np.zeros(p, dtype=np.bool_)
 
-    # Passive set mask (True if coefficient is in passive set c > 0)
-    P_mask = np.zeros(N, dtype=np.bool_)
+    it = 0
+    for it in range(1, max_iters + 1):
+        max_diff = 0.0
+        full_sweep = (it == 1) or (it % 10 == 0)
+        for j in range(p):
+            if not full_sweep and not active[j]:
+                continue
+            g_jj = G[j, j]
+            if g_jj <= 0.0:
+                continue
+            old_b = beta[j]
+            new_b = old_b - grad[j] / g_jj
+            if new_b < 0.0:
+                new_b = 0.0
+            diff = new_b - old_b
+            if diff != 0.0:
+                beta[j] = new_b
+                active[j] = new_b > 0.0
+                if abs(diff) > max_diff:
+                    max_diff = abs(diff)
+                for i in range(p):
+                    grad[i] += diff * G[j, i]
 
-    # Pre-allocate fixed working buffers to avoid heap allocation in inner loops
-    G_sub = np.zeros((N, N), dtype=G.dtype)
-    d_sub = np.zeros(N, dtype=G.dtype)
-    p_indices = np.zeros(N, dtype=np.int64)
-
-    # KKT Pre-check: if no positive gradients exist, optimal solution is 0
-    max_w_init = -1e30
-    for i in range(N):
-        if w[i] > max_w_init:
-            max_w_init = w[i]
-    if max_w_init <= tol:
-        return c
-
-    iter_count = 0
-
-    while iter_count < max_iter:
-        # 1. Find index t in active set (P_mask == False) with maximum positive gradient
-        max_w = tol
-        t = -1
-        for i in range(N):
-            if not P_mask[i] and w[i] > max_w:
-                max_w = w[i]
-                t = i
-
-        # If no positive gradient remains, first-order KKT optimality is reached
-        if t == -1:
+        if full_sweep and max_diff < tol:
             break
 
-        P_mask[t] = True
-
-        # 2. Inner loop: solve unconstrained sub-system on passive set
-        while iter_count < max_iter:
-            iter_count += 1
-
-            # Gather active passive-set indices into index buffer
-            k = 0
-            for i in range(N):
-                if P_mask[i]:
-                    p_indices[k] = i
-                    k += 1
-
-            if k == 0:
-                break
-
-            # Populate pre-allocated contiguous submatrix G_sub[:k, :k] and d_sub[:k]
-            for r in range(k):
-                idx_r = p_indices[r]
-                d_sub[r] = d[idx_r]
-                for col in range(k):
-                    idx_c = p_indices[col]
-                    G_sub[r, col] = G[idx_r, idx_c]
-
-            # Direct LAPACK solve on sliced contiguous view
-            try:
-                z = np.linalg.solve(G_sub[:k, :k], d_sub[:k])
-            except:
-                # Add small Tikhonov diagonal boost if submatrix is rank-deficient
-                for r in range(k):
-                    G_sub[r, r] += 1e-8
-                z = np.linalg.solve(G_sub[:k, :k], d_sub[:k])
-
-            # Check if all passive variables are strictly positive
-            all_pos = True
-            for r in range(k):
-                if z[r] <= 0.0:
-                    all_pos = False
-                    break
-
-            if all_pos:
-                for r in range(k):
-                    c[p_indices[r]] = z[r]
-                for i in range(N):
-                    if not P_mask[i]:
-                        c[i] = 0.0
-                break
-
-            # 3. Handle negative components via alpha interpolation
-            alpha = 1.0
-            for r in range(k):
-                idx = p_indices[r]
-                if z[r] <= 0.0:
-                    diff = c[idx] - z[r]
-                    if diff > 1e-12:
-                        val = c[idx] / diff
-                        if val < alpha:
-                            alpha = val
-
-            # Interpolate towards unconstrained solution
-            for r in range(k):
-                idx = p_indices[r]
-                c[idx] += alpha * (z[r] - c[idx])
-
-            # Move zeroed-out variables back to active set
-            for r in range(k):
-                idx = p_indices[r]
-                if c[idx] <= 1e-12:
-                    c[idx] = 0.0
-                    P_mask[idx] = False
-
-        # 4. Update gradient vector w = d - G @ c
-        for i in range(N):
-            val = 0.0
-            for j in range(N):
-                val += G[i, j] * c[j]
-            w[i] = d[i] - val
-
-    return c
+    return beta, it
 
 
-def fnnls_gram(
-    G: np.ndarray, d: np.ndarray, max_iter: int = 500, tol: float = 1e-6
-) -> np.ndarray:
+def _polish_active_set_gram(
+    X_csc: sp.csc_matrix,
+    y_scaled: NDArray[np.floating],
+    beta_init: NDArray[np.floating],
+    ridge: float = 1e-12,
+    kkt_tol: float = 1e-5,
+    max_outer: int = 5,
+) -> NDArray[np.float64]:
     """
-    Fast NNLS on Gram matrix G = A^T @ A and d = A^T @ y.
-    Decouples solver speed from pixel dimension M.
+    Refine a sparse BVLS solution using the active-support Gram matrix.
+
+    Forms the small Gram system :math:`G_S = X_S^T X_S` restricted to the
+    active support :math:`S = \\{j : \\beta_j > 0\\}` and iteratively pulls
+    in any KKT-violating columns.
+
+    Parameters
+    ----------
+    X_csc : scipy.sparse.csc_matrix, shape (n_active, p)
+        Sparse column-compressed design matrix.
+    y_scaled : ndarray of float, shape (n_active,)
+        Target data vector.
+    beta_init : ndarray of float, shape (p,)
+        Initial non-negative coefficient estimate.
+    ridge : float, optional
+        Diagonal Tikhonov regularisation added to :math:`G_S` for
+        numerical stability, by default ``1e-12``.
+    kkt_tol : float, optional
+        Tolerance on negative gradient violations when screening inactive
+        columns, by default ``1e-5``.
+    max_outer : int, optional
+        Maximum number of outer active-set refinement rounds, by default
+        ``5``.
+
+    Returns
+    -------
+    beta : ndarray of float, shape (p,)
+        Refined non-negative coefficient vector.
     """
-    N = G.shape[0]
-    c = np.zeros(N, dtype=G.dtype)
 
-    # Passive set (True where c > 0) & Active set (True where c == 0)
-    P = np.zeros(N, dtype=bool)
+    beta = np.asarray(beta_init, dtype=np.float64).copy()
+    active = beta > 0.0
 
-    # Gradient w = A^T (y - A c) = d - G @ c
-    w = d.copy()
+    for _ in range(max_outer):
+        s_idx = np.flatnonzero(active)
+        if len(s_idx) == 0:
+            break
 
-    # KKT pre-filtering: if all non-positive gradients, solution is 0
-    if np.all(w <= tol):
-        return c
+        X_s = X_csc[:, s_idx]
+        G_s = (X_s.T @ X_s).toarray().astype(np.float64, copy=False)
+        G_s[np.diag_indices_from(G_s)] += ridge
+        c_s = np.asarray(X_s.T @ y_scaled, dtype=np.float64)
 
-    iter_count = 0
-    while not np.all(P) and np.max(w[~P]) > tol and iter_count < max_iter:
-        # Find index with maximum positive gradient in active set
-        w_active = w.copy()
-        w_active[P] = -np.inf
-        t = np.argmax(w_active)
+        beta_s, _ = _nnls_gram_cd(G_s, c_s, max_iters=2000, tol=1e-9)
+        beta[:] = 0.0
+        beta[s_idx] = beta_s
+        active = beta > 0.0
 
-        P[t] = True
+        resid = y_scaled - X_s @ beta_s.astype(X_s.dtype)
+        neg_grad = np.asarray(X_csc.T @ resid, dtype=np.float64)
+        neg_grad[active] = -np.inf
 
-        # Solve inner unconstrained system on passive set: G_P c_P = d_P
-        while iter_count < max_iter:
-            iter_count += 1
-            G_P = G[np.ix_(P, P)]
-            d_P = d[P]
+        violators = np.flatnonzero(neg_grad > kkt_tol)
+        if len(violators) == 0:
+            break
+        if len(violators) > 64:
+            top = np.argpartition(neg_grad[violators], -64)[-64:]
+            violators = violators[top]
+        active[violators] = True
 
-            try:
-                c_P = np.linalg.solve(G_P, d_P)
-            except np.linalg.LinAlgError:
-                # Regularize slightly if singular
-                c_P = np.linalg.solve(G_P + 1e-8 * np.eye(G_P.shape[0]), d_P)
+    return beta
 
-            # If all passive variables positive, update c and recompute gradient
-            if np.all(c_P > 0):
-                c[P] = c_P
-                c[~P] = 0.0
-                break
 
-            # Handle negative passive variables via interpolation
-            c_curr = c[P]
-            alpha = np.min(c_curr[c_P <= 0] / (c_curr[c_P <= 0] - c_P[c_P <= 0]))
-            c[P] += alpha * (c_P - c_curr)
+def _solve_nnls(
+    X: sp.csc_matrix | NDArray[np.floating],
+    y: NDArray[np.floating],
+    method: str,
+    max_iters: int,
+    tol: float,
+    nnls_threads: int,
+    gram_polish: bool = False,
+) -> tuple[NDArray[np.float64], int]:
+    """
+    Solve non-negative least squares for sparse CSC or dense matrices.
 
-            # Move zeroed variables back to active set
-            P[c <= 1e-12] = False
-            c[~P] = 0.0
+    Minimises :math:`\\|X \\beta - y\\|_2^2` subject to
+    :math:`\\beta \\ge 0`.
 
-        w = d - G @ c
+    Parameters
+    ----------
+    X : scipy.sparse.csc_matrix or ndarray of float, shape (n_active, n_cols)
+        Sparse CSC or Fortran-contiguous dense design matrix.
+    y : ndarray of float, shape (n_active,)
+        Target observation vector.
+    method : {"adelie", "scipy"}
+        NNLS solver backend to use. Falls back to ``"scipy"`` if
+        ``"adelie"`` is unavailable.
+    max_iters : int
+        Maximum number of solver iterations.
+    tol : float
+        Convergence tolerance for the solver.
+    nnls_threads : int
+        Number of OpenMP threads passed to `adelie`.
+    gram_polish : bool, optional
+        If ``True`` and ``X`` is sparse, polish the active support using
+        `_polish_active_set_gram`, by default ``False``.
 
-    return c
+    Returns
+    -------
+    coeffs : ndarray of float, shape (n_cols,)
+        Best-fit non-negative coefficient vector.
+    iters : int
+        Number of solver iterations performed (``0`` for ``"scipy"``).
+    """
+    is_sparse = sp.issparse(X)
+    n_cols = X.shape[1]
+
+    if method == "adelie":
+        try:
+            os.environ.setdefault("OMP_PROC_BIND", "FALSE")
+            import adelie
+        except ImportError:
+            method = "scipy"
+        else:
+            if is_sparse:
+                X_ad = adelie.matrix.sparse(X, n_threads=nnls_threads)
+            else:
+                X_ad = adelie.matrix.dense(X, n_threads=nnls_threads)
+
+            state = adelie.solver.bvls(
+                X_ad,
+                y,
+                lower=np.zeros(n_cols, dtype=y.dtype),
+                upper=np.full(n_cols, np.inf, dtype=y.dtype),
+                max_iters=max_iters,
+                tol=tol,
+                n_threads=nnls_threads,
+            )
+            state.solve()
+            coeffs = np.array(state.beta, dtype=np.float64, copy=True)
+            iters = int(state.iters)
+            del state, X_ad
+
+            if gram_polish and is_sparse:
+                coeffs = _polish_active_set_gram(
+                    X, y, coeffs, kkt_tol=min(float(tol), 1e-5)
+                )
+            return coeffs, iters
+
+    if method == "scipy":
+        X_dense = np.asfortranarray(X.toarray(), dtype=float_dtype) if is_sparse else X
+        coeffs, _ = scipy.optimize.nnls(X_dense, y, maxiter=max_iters)
+        return np.asarray(coeffs, dtype=np.float64), 0
+
+    raise ValueError(
+        f"Unsupported `nnls_method` '{method}'. Supported methods: 'scipy', 'adelie'."
+    )
 
 
 def fennls(
@@ -609,7 +627,7 @@ class CDNNLS:
     def _run_classic(self, n_iter: int, epsilon: float = 1e-6):
         X = np.asfortranarray(self.X)
         L = (X**2).sum(axis=0)
-        if sparse.issparse(self.X):
+        if sp.issparse(self.X):
             self.w = self._sparse_cd_classic(
                 self.X.data, self.X.indices, self.X.indptr, self.y, L, n_iter
             )
