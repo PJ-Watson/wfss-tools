@@ -206,7 +206,7 @@ class SpectralDataModel(ABC):
 
     def apply_nuisance_coeffs(self, nuisance_coeffs: NDArray[np.floating]) -> None:
         """
-        Persist solved nuisance parameters on the underlying data object.
+        Store fitted nuisance parameters on the underlying data object.
 
         Parameters
         ----------
