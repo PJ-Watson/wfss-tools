@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import MutableMapping
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
-__all__ = ["recursive_merge", "seg_slice"]
+__all__ = [
+    "recursive_merge",
+    "seg_slice",
+    "log_with_offset",
+    "LINE_UP",
+    "LINE_CLEAR",
+]
 
 
 def recursive_merge(d1: dict, d2: dict) -> dict:
@@ -100,3 +107,57 @@ def seg_slice(
         ),
     )
     return new_idxs
+
+
+LINE_UP = "\033[1A"
+LINE_CLEAR = "\x1b[2K"
+
+
+def log_with_offset(
+    s: str,
+    blank_lines: int = 1,
+    curr_line: str = "",
+    logfile: Path | None = None,
+    verbose: bool = True,
+    timestamp: bool = True,
+) -> None:
+    """
+    Print to previous lines on the console.
+
+    Parameters
+    ----------
+    s : str
+        The string to print.
+    blank_lines : int, optional
+        How many blank lines to leave between the current one and the
+        previous, by default ``1``.
+    curr_line : str, optional
+        The string to print to the current line, by default ``""``.
+    logfile : Path | None, optional
+        The file to write all information to. If ``None`` (default),
+        logs will only be printed to the console.
+    verbose : bool, optional
+        If ``True`` (default), logs will be printed to the console.
+    timestamp : bool, optional
+        If ``True`` (default), messages in ``logfile`` will include the
+        current timestamp.
+    """
+
+    if verbose:
+        print(
+            (blank_lines + 1) * LINE_UP
+            + LINE_CLEAR
+            + s
+            + (blank_lines + 1) * ("\n" + LINE_CLEAR)
+            + curr_line,
+            flush=True,
+        )
+
+    if timestamp:
+        s = f"[{datetime.datetime.now()}] {s}"
+
+    if logfile is not None:
+        with open(logfile, "a") as f:
+            print(s, file=f, flush=True)
+
+    return

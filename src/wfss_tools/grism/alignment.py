@@ -1,15 +1,20 @@
 """A module for stacking grism beams, aligning imaging, and spatial binning."""
 
+from __future__ import annotations
+
 from os import PathLike
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from astropy.io import fits
-from grizli.multifit import MultiBeam
 from numpy.typing import ArrayLike
 
-from wfss_tools.grism.utils import align_direct_images, gen_stacked_beams
-from wfss_tools.utils import recursive_merge
+from wfss_tools.grism.utils import align_direct_images
 from wfss_tools.sed.binning import bin_and_save
+from wfss_tools.utils import recursive_merge
+
+if TYPE_CHECKING:
+    from grizli.multifit import MultiBeam
 
 __all__ = ["BeamAligner"]
 
@@ -349,6 +354,10 @@ class BeamAligner:
             raise an error.
         """
 
+        from grizli.multifit import MultiBeam
+
+        from wfss_tools.grism.backends.grizli_utils import gen_stacked_beams
+
         new_beam_loc = self.default_beam_path
 
         mb_kwargs = recursive_merge(self.multibeam_kwargs, multibeam_kwargs)
@@ -437,6 +446,8 @@ class BeamAligner:
         """
 
         if multib is None:
+            from grizli.multifit import MultiBeam
+
             beam_loc = self.beam_path or self.default_beam_path
             multib = MultiBeam(
                 str(beam_loc),

@@ -36,12 +36,12 @@ from wfss_tools.grism.specgen import (
     CLOUDY_LINE_MAP,
     check_coverage,
 )
-from wfss_tools.grism.utils import (
+from wfss_tools.sed.core_2d import SEDFitResult
+from wfss_tools.utils import (
     LINE_UP,
     log_with_offset,
+    recursive_merge,
 )
-from wfss_tools.utils import recursive_merge
-from wfss_tools.sed.core_2d import SEDFitResult
 
 __all__ = [
     "DEFAULT_PLINE",
