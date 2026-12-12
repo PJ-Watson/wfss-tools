@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,9 @@ class SpectralDataModel(ABC):
 
     backend_type: str = "base"
     _registry: dict[str, type[SpectralDataModel]] = {}
+    _builtin_backends: dict[str, tuple[str, str | None]] = {
+        "grizli_multibeam": ("wfss_tools.grism.backends.grizli", "grizli"),
+    }
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -270,6 +274,21 @@ class SpectralDataModel(ABC):
         backend_type = group.attrs["backend_type"]
         if isinstance(backend_type, bytes):
             backend_type = backend_type.decode("utf-8")
+        if backend_type not in cls._registry and backend_type in cls._builtin_backends:
+            module_path, extra_name = cls._builtin_backends[backend_type]
+            try:
+                importlib.import_module(module_path)
+            except ImportError as exc:
+                extra_hint = (
+                    " Install the optional dependency with "
+                    f"`pip install wfss-tools[{extra_name}]`."
+                    if extra_name
+                    else ""
+                )
+                raise ImportError(
+                    f"Cannot load `backend_type` '{backend_type}': failed to import "
+                    f"'{module_path}'.{extra_hint}"
+                ) from exc
         if backend_type not in cls._registry:
             raise ValueError(
                 f"Unknown `backend_type` '{backend_type}'. "

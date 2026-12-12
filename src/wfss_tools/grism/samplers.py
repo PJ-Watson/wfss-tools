@@ -1,5 +1,6 @@
 """Classes for sampling model seeds and spectral templates."""
 
+import importlib
 import io
 import json
 import multiprocessing
@@ -148,6 +149,9 @@ class TemplateSampler:
 
     sampler_type: str = "base"
     _registry: dict[str, type["TemplateSampler"]] = {}
+    _builtin_samplers: dict[str, tuple[str, str | None]] = {
+        "bagpipes": ("wfss_tools.grism.bagpipes_utils", "bagpipes"),
+    }
 
     def __init__(self, n_regions: int, seed: int = 2744, **kwargs):
 
@@ -339,6 +343,22 @@ class TemplateSampler:
         sampler_type = group.attrs["sampler_type"]
         if isinstance(sampler_type, bytes):
             sampler_type = sampler_type.decode("utf-8")
+
+        if sampler_type not in cls._registry and sampler_type in cls._builtin_samplers:
+            module_path, extra_name = cls._builtin_samplers[sampler_type]
+            try:
+                importlib.import_module(module_path)
+            except ImportError as exc:
+                extra_hint = (
+                    " Install the optional dependency with "
+                    f"`pip install wfss-tools[{extra_name}]`."
+                    if extra_name
+                    else ""
+                )
+                raise ImportError(
+                    f"Cannot load `sampler_type` '{sampler_type}': failed to import "
+                    f"'{module_path}'.{extra_hint}"
+                ) from exc
 
         if sampler_type not in cls._registry:
             raise ValueError(

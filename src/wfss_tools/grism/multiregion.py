@@ -354,7 +354,14 @@ class MultiRegionFit:
         FileNotFoundError
             If ``self.beam_path`` is ``None`` or does not exist on disk.
         """
-        from wfss_tools.grism.backends.grizli import GrizliBeamBackend
+        try:
+            from wfss_tools.grism.backends.grizli import GrizliBeamBackend
+        except ImportError as exc:
+            raise ImportError(
+                "`grizli` is required for the default `GrizliBeamBackend`. "
+                "Install it with `pip install wfss-tools[grizli]`, or pass an "
+                "explicit `data_model` to `MultiRegionFit`."
+            ) from exc
 
         if self.beam_path is None or not self.beam_path.is_file():
             raise FileNotFoundError(
@@ -1509,8 +1516,6 @@ class MultiRegionFit:
         MultiRegionFit
             A restored fitter instance.
         """
-
-        from wfss_tools.grism.backends.grizli import GrizliBeamBackend
 
         filepath = Path(filepath)
         obj = cls.__new__(cls)
