@@ -8,7 +8,7 @@ dynamic = ["version"]
 authors = [
   { name="Peter J. Watson", email="peter.watson+NT@inaf.it" },
 ]
-description = "A set of tools for processing JWST NIRISS/WFSS data."
+description = "A set of tools for processing and fitting spatially-resolved WFSS data."
 readme = "README.md"
 requires-python = ">=3.13"
 classifiers = [
@@ -27,14 +27,15 @@ dependencies = [
     "tqdm>=4.67",
     "scipy>=1.18",
     "reproject>=0.14",
-    "drizzlepac>=3.11.0",
     "photutils>=3.0",
     "shapely>=2.0.4",
-    "grizli[jwst,aws]@git+https://github.com/PJ-Watson/grizli@new_workflow",
     "pypher>=0.7.3",
     "tomlkit",
     "psutil",
     "spectres>=3.0",
+    "h5py>=3.12",
+    "numba>=0.61",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -46,7 +47,12 @@ bagpipes = [
     "bagpipes-extended@git+https://github.com/PJ-Watson/bagpipes-extended",
     "bagpipes>=1.3.6",
 ]
-all = ["wfss-tools[adaptive-binning, bagpipes]"]
+grizli = [
+    "grizli[jwst,aws]@git+https://github.com/PJ-Watson/grizli@new_workflow",
+    "drizzlepac>=3.11.0",
+    "scikit-learn",
+]
+all = ["wfss-tools[adaptive-binning, bagpipes, grizli]"]
 
 [project.urls]
 "Homepage" = "https://github.com/PJ-Watson/wfss-tools"
