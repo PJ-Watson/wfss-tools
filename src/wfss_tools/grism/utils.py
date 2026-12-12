@@ -3,6 +3,7 @@ General utility functions related to handling grism data.
 """
 
 import datetime
+from collections.abc import Sequence
 from copy import deepcopy
 from os import PathLike
 from pathlib import Path
@@ -16,7 +17,7 @@ from grizli import utils as grizli_utils
 from grizli.model import BeamCutout, GrismDisperser
 from grizli.multifit import MultiBeam
 from numba import njit
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from tqdm import tqdm
 
 __all__ = [
@@ -451,31 +452,32 @@ def gen_stacked_beams(
 
 @njit(fastmath=False, parallel=False, cache=True, boundscheck=False)
 def shift_and_accumulate_2d(
-    in_sci: np.ndarray,
-    in_wht: np.ndarray,
+    in_sci: NDArray[np.floating],
+    in_wht: NDArray[np.floating],
     dx: float,
     dy: float,
-    out_sci: np.ndarray,
-    out_wht: np.ndarray,
+    out_sci: NDArray[np.floating],
+    out_wht: NDArray[np.floating],
 ) -> None:
     """
-    Exact 2D box-overlap shift-and-add kernel with strict flux conservation.
+    Exact 2D box-overlap shift-and-add kernel with flux conservation.
 
     Parameters
     ----------
-    in_sci : numpy.ndarray
+    in_sci : ndarray of float, shape (ny, nx)
         2D array of input science values.
-    in_wht : numpy.ndarray
+    in_wht : ndarray of float, shape (ny, nx)
         2D array of input inverse variance weights.
     dx : float
         Subpixel shift along the x-axis in pixel units.
     dy : float
         Subpixel shift along the y-axis in pixel units.
-    out_sci : numpy.ndarray
-        2D accumulator image, modified in-place with weighted science
+    out_sci : ndarray of float, shape (out_ny, out_nx)
+        The 2D output array, modified in-place with weighted science
         values.
-    out_wht : numpy.ndarray
-        2D accumulator image, modified in-place with accumulated weights.
+    out_wht : ndarray of float, shape (out_ny, out_nx)
+        The 2D output weight array, modified in-place with accumulated
+        weights.
     """
     ny, nx = in_sci.shape
     out_ny, out_nx = out_sci.shape
@@ -542,43 +544,95 @@ def shift_and_accumulate_2d(
                     out_wht[oy1, ox1] += w_in * w11
 
 
-@njit(fastmath=False, parallel=False, cache=True, boundscheck=False)
-def _reproject_subpixel_fast_numba(
-    in_data: np.ndarray,
-    map_x: np.ndarray,
-    map_y: np.ndarray,
-    out_grid: np.ndarray,
-    subsample: int = 4,
-) -> None:
+def _compute_corner_map(
+    in_wcs: WCS,
+    in_shape: tuple[int, int],
+    out_wcs: WCS,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """
-    Fused Numba kernel for bilinear subpixel reprojection.
+    Map the input pixel corners to target output pixel coordinates.
 
     Parameters
     ----------
-    in_data : numpy.ndarray
+    in_wcs : WCS
+        Input image WCS.
+    in_shape : tuple of int
+        Input image shape ``(ny, nx)``.
+    out_wcs : WCS
+        Target output image WCS.
+
+    Returns
+    -------
+    map_x : ndarray of float, shape (ny + 1, nx + 1)
+        Target x-coordinates of the input pixel corners.
+    map_y : ndarray of float, shape (ny + 1, nx + 1)
+        Target y-coordinates of the input pixel corners.
+    """
+
+    ny, nx = in_shape
+
+    # Create grid of integer pixel corners in 0-indexed pixel space:
+    # [-0.5, ..., N-0.5]
+    grid_y, grid_x = np.meshgrid(
+        np.arange(ny + 1, dtype=np.float64) - 0.5,
+        np.arange(nx + 1, dtype=np.float64) - 0.5,
+        indexing="ij",
+    )
+
+    # Evaluate WCS only at pixel corners
+    ra_corners, dec_corners = in_wcs.all_pix2world(grid_x.ravel(), grid_y.ravel(), 0)
+
+    map_x_raw, map_y_raw = out_wcs.all_world2pix(ra_corners, dec_corners, 0)
+
+    return (
+        map_x_raw.reshape(ny + 1, nx + 1),
+        map_y_raw.reshape(ny + 1, nx + 1),
+    )
+
+
+@njit(fastmath=False, parallel=False, cache=True, boundscheck=False)
+def _reproject_subpixel_fast_numba(
+    in_data: NDArray[np.floating],
+    map_x: NDArray[np.float64],
+    map_y: NDArray[np.float64],
+    out_grid: NDArray[np.floating],
+    subsample: int = 4,
+    pixfrac: float = 1.0,
+) -> None:
+    """
+    Numba kernel for bilinear subpixel reprojection with optional pixfrac.
+
+    Parameters
+    ----------
+    in_data : ndarray of float, shape (ny, nx)
         2D input image array to be reprojected.
-    map_x : numpy.ndarray
-        2D array of target x-coordinates at the pixel corners of ``in_data``,
-        with shape ``(ny + 1, nx + 1)``.
-    map_y : numpy.ndarray
-        2D array of target y-coordinates at the pixel corners of ``in_data``,
-        with shape ``(ny + 1, nx + 1)``.
-    out_grid : numpy.ndarray
-        2D output accumulator grid, modified in-place with accumulated flux.
+    map_x : ndarray of float, shape (ny + 1, nx + 1)
+        Target x-coordinates at the pixel corners of ``in_data``.
+    map_y : ndarray of float, shape (ny + 1, nx + 1)
+        Target y-coordinates at the pixel corners of ``in_data``.
+    out_grid : ndarray of float, shape (out_ny, out_nx)
+        The 2D output grid, modified in place with the accumulated flux.
     subsample : int, optional
-        Subpixel sampling factor per side (e.g. ``4`` gives 16 subpixels per
-        pixel). By default ``4``.
+        Subpixel sampling factor per side, by default ``4``. Higher values
+        will generally give a more accurate result, at the cost of
+        increased computation time.
+    pixfrac : float, optional
+        Linear drop shrink factor in ``(0, 1]``, by default ``1.0``.
     """
 
     ny, nx = in_data.shape
     out_ny, out_nx = out_grid.shape
+
     inv_sub = 1.0 / subsample
     sub_flux_scale = inv_sub * inv_sub
 
-    # Precompute 1D subpixel offsets once outside the pixel loops
+    # Precompute 1D subpixel offsets shrunk symmetrically by pixfrac
     weights = np.empty(subsample, dtype=np.float64)
     for i in range(subsample):
-        weights[i] = (i + 0.5) * inv_sub
+        weights[i] = 0.5 + ((i + 0.5) * inv_sub - 0.5) * pixfrac
+
+    u_start = 0.5 - 0.5 * pixfrac
+    u_step = pixfrac * inv_sub
 
     x_hi_bound = out_nx - 0.5
     y_hi_bound = out_ny - 0.5
@@ -626,13 +680,15 @@ def _reproject_subpixel_fast_numba(
 
                             x_left = v_inv * x00 + v * x01
                             x_right = v_inv * x10 + v * x11
-                            dx_step = (x_right - x_left) * inv_sub
-                            target_x = x_left + 0.5 * dx_step
+                            dx_span = x_right - x_left
+                            dx_step = dx_span * u_step
+                            target_x = x_left + (u_start + 0.5 * u_step) * dx_span
 
                             y_left = v_inv * y00 + v * y01
                             y_right = v_inv * y10 + v * y11
-                            dy_step = (y_right - y_left) * inv_sub
-                            target_y = y_left + 0.5 * dy_step
+                            dy_span = y_right - y_left
+                            dy_step = dy_span * u_step
+                            target_y = y_left + (u_start + 0.5 * u_step) * dy_span
 
                             for _ in range(subsample):
                                 ox = int(np.floor(target_x + 0.5))
@@ -648,13 +704,15 @@ def _reproject_subpixel_fast_numba(
 
                             x_left = v_inv * x00 + v * x01
                             x_right = v_inv * x10 + v * x11
-                            dx_step = (x_right - x_left) * inv_sub
-                            target_x = x_left + 0.5 * dx_step
+                            dx_span = x_right - x_left
+                            dx_step = dx_span * u_step
+                            target_x = x_left + (u_start + 0.5 * u_step) * dx_span
 
                             y_left = v_inv * y00 + v * y01
                             y_right = v_inv * y10 + v * y11
-                            dy_step = (y_right - y_left) * inv_sub
-                            target_y = y_left + 0.5 * dy_step
+                            dy_span = y_right - y_left
+                            dy_step = dy_span * u_step
+                            target_y = y_left + (u_start + 0.5 * u_step) * dy_span
 
                             for _ in range(subsample):
                                 ox = int(np.floor(target_x + 0.5))
@@ -676,6 +734,7 @@ def reproject_subpixel(
     out_wcs: WCS,
     shape_out: tuple,
     subsample: int = 4,
+    pixfrac: float = 1.0,
 ) -> np.ndarray:
     """
     Flux-conserving reprojection via WCS mapping and subpixel oversampling.
@@ -692,6 +751,8 @@ def reproject_subpixel(
     subsample : int, optional
         Subpixel sampling factor per side (e.g. ``4`` gives 16 subpixels
         per pixel). By default ``4``.
+    pixfrac : float, optional
+        Linear drop shrink factor in ``(0, 1]``, by default ``1.0``.
 
     Returns
     -------
@@ -700,23 +761,12 @@ def reproject_subpixel(
     """
 
     in_data, in_wcs = input_data
-    ny, nx = in_data.shape
-    out_grid = np.zeros(shape_out, dtype=np.float32)
 
-    # Create grid of integer pixel corners in 0-indexed pixel space:
-    # [-0.5, ..., N-0.5]
-    grid_y, grid_x = np.meshgrid(
-        np.arange(ny + 1, dtype=np.float64) - 0.5,
-        np.arange(nx + 1, dtype=np.float64) - 0.5,
-        indexing="ij",
+    map_x, map_y = _compute_corner_map(
+        in_wcs=in_wcs, in_shape=in_data.shape, out_wcs=out_wcs
     )
 
-    # Evaluate WCS only at pixel corners
-    ra_corners, dec_corners = in_wcs.all_pix2world(grid_x.ravel(), grid_y.ravel(), 0)
-    map_x_raw, map_y_raw = out_wcs.all_world2pix(ra_corners, dec_corners, 0)
-
-    map_x = map_x_raw.reshape(ny + 1, nx + 1)
-    map_y = map_y_raw.reshape(ny + 1, nx + 1)
+    out_grid = np.zeros(shape_out, dtype=np.float32)
 
     # Run numba function for subpixel evaluation and accumulation
     _reproject_subpixel_fast_numba(
@@ -725,6 +775,7 @@ def reproject_subpixel(
         map_y,
         out_grid,
         subsample=subsample,
+        pixfrac=pixfrac,
     )
 
     return out_grid

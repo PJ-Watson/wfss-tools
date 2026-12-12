@@ -44,6 +44,13 @@ def init_bagpipes_spec_gen(
         Angstroms.
     """
 
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(limits=1)
+    except ImportError:
+        pass
+
     global spec_generator
     spec_generator = BagpipesSpecGenerator(
         fit_instructions=fit_instructions, veldisp=veldisp, spec_wavs=spec_wavs
