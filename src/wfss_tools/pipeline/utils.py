@@ -1,16 +1,20 @@
 """Pipeline utility functions."""
 
+from __future__ import annotations
+
 import os
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
-from grizli import utils as grizli_utils
-from grizli.multifit import MultiBeam
 from numpy.typing import ArrayLike
 from tqdm import tqdm
+
+if TYPE_CHECKING:
+    from grizli.multifit import MultiBeam
 
 __all__ = [
     "parse_images_from_pattern",
@@ -43,6 +47,14 @@ def parse_images_from_pattern(img_dir: os.PathLike, pattern: str = "*.fits") -> 
         dictionary, containg basic information on the image and its
         location.
     """
+
+    try:
+        from grizli import utils as grizli_utils
+    except ImportError as exc:
+        raise ImportError(
+            "`grizli` is required for `parse_images_from_pattern()`. "
+            "Install it with `pip install wfss-tools[grizli]`."
+        ) from exc
 
     out_dict = {}
     for i, filepath in enumerate(img_dir.glob(f"{pattern}")):
