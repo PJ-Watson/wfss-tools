@@ -15,7 +15,6 @@ __all__ = [
     "run_det1",
     "gen_associations",
     "process_using_aws",
-    "recursive_merge",
     "load_assoc",
     "grism_background_subtraction",
     "extract_fits_info",
@@ -490,39 +489,6 @@ def process_using_aws(
         field_name,
         filter_combinations={"ir": ["F115WN-CLEAR", "F150WN-CLEAR", "F200WN-CLEAR"]},
     )
-
-
-def recursive_merge(d1: dict, d2: dict) -> dict:
-    """
-    Recursively merge two dictionaries.
-
-    Values from the second are prioritised in case of conflicts. This code
-    was originally posted on stackoverflow, by Aaron Hall and Bobik.
-
-    Parameters
-    ----------
-    d1 : dict
-        The original dictionary.
-    d2 : dict
-        The new dictionary, which can overwrite values in `d1`.
-
-    Returns
-    -------
-    dict
-        The merged dictionary.
-    """
-
-    from collections.abc import MutableMapping
-
-    for k, v in d1.items():
-        if k in d2:
-            # this next check is the only difference!
-            if all(isinstance(e, MutableMapping) for e in (v, d2[k])):
-                d2[k] = recursive_merge(v, d2[k])
-            # we could further check types and merge as appropriate here.
-    d3 = d1.copy()
-    d3.update(d2)
-    return d3
 
 
 def grism_background_subtraction(

@@ -11,7 +11,7 @@ from astropy.wcs import WCS
 from grizli import prep
 from numpy.typing import ArrayLike
 
-__all__ = ["parse_files_grizli_aws", "seg_slice", "regen_catalogue"]
+__all__ = ["parse_files_grizli_aws", "regen_catalogue"]
 
 
 def split(delimiters, string: str, maxsplit: int = 0):
@@ -172,66 +172,6 @@ def parse_files_grizli_aws(
     # Pixelscale
     # _sci, _var
     return obs_dict
-
-
-def seg_slice(
-    seg_map: ArrayLike,
-    seg_id: int,
-    padding: int = 50,
-    equal_ratio: bool = False,
-) -> tuple:
-    """
-    Find the location of an object in a segmentation map.
-
-    Parameters
-    ----------
-    seg_map : ArrayLike
-        The segmentation map, where each pixel value indicates the ID of
-        the object to which that pixel belongs.
-    seg_id : int
-        The ID of the object to find.
-    padding : int, optional
-        The extra padding to add to the object boundaries, by default 50.
-    equal_ratio : bool, optiona
-        Force the slice to be a square.
-
-    Returns
-    -------
-    tuple
-        The indices of the object in the array.
-    """
-
-    x_idxs, y_idxs = (seg_map == seg_id).nonzero()
-
-    x_min = np.nanmin(x_idxs)
-    x_max = np.nanmax(x_idxs)
-    y_min = np.nanmin(y_idxs)
-    y_max = np.nanmax(y_idxs)
-
-    x_pad = y_pad = padding
-    if equal_ratio:
-        x_width = x_max - x_min
-        y_width = y_max - y_min
-        if x_width > y_width:
-            y_pad = (x_width - y_width) // 2 + padding
-            x_pad = padding
-        elif x_width > y_width:
-            x_pad = (x_width - y_width) // 2 + padding
-            y_pad = padding
-        else:
-            pass
-
-    new_idxs = (
-        slice(
-            int(np.nanmax([x_min - x_pad, 0])),
-            int(np.nanmin([x_max + x_pad, seg_map.shape[0]])),
-        ),
-        slice(
-            int(np.nanmax([y_min - y_pad, 0])),
-            int(np.nanmin([y_max + y_pad, seg_map.shape[1]])),
-        ),
-    )
-    return new_idxs
 
 
 def regen_catalogue(

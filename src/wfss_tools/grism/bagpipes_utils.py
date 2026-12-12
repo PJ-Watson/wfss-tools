@@ -2,6 +2,7 @@
 
 import ast
 import multiprocessing
+from functools import partial
 from itertools import repeat
 from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
@@ -15,7 +16,7 @@ from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, air_to_vac
 # Grizli is much faster, but shouldn't be a required dependency
 try:
     from grizli.utils_numba.interp import interp_conserve_c as interp_conserve_flux
-except Exception:
+except ImportError:
     from spectres import spectres
 
     interp_conserve_flux = partial(spectres, fill=0.0)
