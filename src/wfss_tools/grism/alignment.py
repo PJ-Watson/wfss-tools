@@ -8,7 +8,7 @@ from grizli.multifit import MultiBeam
 from numpy.typing import ArrayLike
 
 from wfss_tools.grism.utils import align_direct_images, gen_stacked_beams
-from wfss_tools.pipeline.reduction import recursive_merge
+from wfss_tools.utils import recursive_merge
 from wfss_tools.sed.binning import bin_and_save
 
 __all__ = ["BeamAligner"]

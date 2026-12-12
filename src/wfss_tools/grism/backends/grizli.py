@@ -24,7 +24,7 @@ from reproject import reproject_interp
 from wfss_tools.grism import float_dtype
 from wfss_tools.grism.backends.base import LineModelData, SpectralDataModel
 from wfss_tools.grism.samplers import dumps_numpy_json, loads_numpy_json
-from wfss_tools.pipeline.reduction import recursive_merge
+from wfss_tools.utils import recursive_merge
 
 __all__ = [
     "DEFAULT_PLINE",

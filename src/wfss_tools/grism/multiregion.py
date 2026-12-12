@@ -40,7 +40,7 @@ from wfss_tools.grism.utils import (
     LINE_UP,
     log_with_offset,
 )
-from wfss_tools.pipeline.reduction import recursive_merge
+from wfss_tools.utils import recursive_merge
 from wfss_tools.sed.core_2d import SEDFitResult
 
 __all__ = [

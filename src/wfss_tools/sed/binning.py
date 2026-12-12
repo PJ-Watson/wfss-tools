@@ -637,7 +637,7 @@ def bin_and_save(
     if isinstance(seg_map, PathLike):
         seg_map = fits.getdata(seg_map, seg_hdu_index)
 
-    from wfss_tools.pipeline import seg_slice
+    from wfss_tools.utils import seg_slice
 
     obj_img_idxs = seg_slice(seg_map, obj_id, padding=padding)
 
