@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING

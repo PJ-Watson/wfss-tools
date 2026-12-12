@@ -6,6 +6,7 @@ import os
 
 import numba
 import numpy as np
+import scipy.optimize
 from numba import jit, njit
 from numpy.typing import ArrayLike, NDArray
 from scipy import sparse as sp

@@ -14,8 +14,8 @@ from numpy.typing import ArrayLike
 
 import wfss_tools
 from wfss_tools.grism.bagpipes_utils import BagpipesTemplateSampler
-from wfss_tools.utils import recursive_merge
 from wfss_tools.sed.core_2d import SEDFitResult, SEDFitter2D
+from wfss_tools.utils import recursive_merge
 
 __all__ = ["Bagpipes2D"]
 
@@ -520,7 +520,7 @@ class Bagpipes2D(SEDFitter2D):
         self,
         fit_result: SEDFitResult,
         region_ids: ArrayLike,
-        spec_wavs: ArrayLike = np.arange(10000.0, 23000.0, 22.5),
+        spec_wavs: ArrayLike | None = None,
         veldisp: float = 50.0,
         seed: int = 2744,
         cpu_count: int = -1,
@@ -538,7 +538,7 @@ class Bagpipes2D(SEDFitter2D):
             The ordered array of spatial bin IDs to sample.
         spec_wavs : ArrayLike, optional
             The wavelength grid (in Angstroms) on which templates will be
-            evaluated.
+            evaluated. If ``None`` (default), uses the sampler default.
         veldisp : float, optional
             The velocity dispersion of the template spectra in km/s, by
             default ``50.0``.
@@ -572,6 +572,6 @@ class Bagpipes2D(SEDFitter2D):
             cpu_count=cpu_count,
             cache_all_spectra=cache_all_spectra,
             veldisp=veldisp,
-            spec_wavs=np.asarray(spec_wavs),
+            spec_wavs=np.asarray(spec_wavs) if spec_wavs is not None else None,
             **kwargs,
         )

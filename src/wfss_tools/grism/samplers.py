@@ -148,6 +148,7 @@ class TemplateSampler:
     """
 
     sampler_type: str = "base"
+    line_name_key: str = "name"
     _registry: dict[str, type["TemplateSampler"]] = {}
     _builtin_samplers: dict[str, tuple[str, str | None]] = {
         "bagpipes": ("wfss_tools.grism.bagpipes_utils", "bagpipes"),
@@ -438,6 +439,7 @@ class GrizliTemplateSampler(TemplateSampler):
     """
 
     sampler_type: str = "grizli"
+    line_name_key: str = "grizli"
 
     def __init__(
         self,
@@ -446,7 +448,7 @@ class GrizliTemplateSampler(TemplateSampler):
         cpu_count: int = multiprocessing.cpu_count(),
         cache_all_spectra: bool = True,
         veldisp: float = 50,
-        spec_wavs: NDArray[np.floating] = np.arange(10000.0, 23000.0, 22.5),
+        spec_wavs: NDArray[np.floating] | None = None,
         apply_R_curve: bool = False,
         redshift: float = 0,
         apply_IGM: bool = True,
@@ -460,6 +462,8 @@ class GrizliTemplateSampler(TemplateSampler):
         self.cpu_count = cpu_count
 
         self.veldisp = veldisp
+        if spec_wavs is None:
+            spec_wavs = np.arange(10000.0, 23000.0, 22.5)
         self.spec_wavs = spec_wavs
 
         # Temporary hack, need to actually pass the region IDs through to start with.
