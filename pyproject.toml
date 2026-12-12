@@ -33,7 +33,8 @@ dependencies = [
     "grizli[jwst,aws]@git+https://github.com/PJ-Watson/grizli@new_workflow",
     "pypher>=0.7.3",
     "tomlkit",
-    "psutil"
+    "psutil",
+    "spectres>=3.0",
 ]
 
 [project.optional-dependencies]

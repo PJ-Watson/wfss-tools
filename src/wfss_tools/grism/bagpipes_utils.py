@@ -11,7 +11,15 @@ import h5py
 import numpy as np
 from bagpipes import config
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, air_to_vac
-from grizli.utils_numba.interp import interp_conserve_c
+
+# Grizli is much faster, but shouldn't be a required dependency
+try:
+    from grizli.utils_numba.interp import interp_conserve_c as interp_conserve_flux
+except Exception:
+    from spectres import spectres
+
+    interp_conserve_flux = partial(spectres, fill=0.0)
+
 from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.grism import float_dtype
@@ -743,7 +751,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
             resampled_spectra = np.array(
                 self.process_pool.starmap(
-                    interp_conserve_c,
+                    interp_conserve_flux,
                     zip(repeat(new_wavs), redshifted_wavs, convolved_line_templates),
                 )
             )
@@ -770,7 +778,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         self.model_emline_spectra = np.array(
             self.process_pool.starmap(
-                interp_conserve_c,
+                interp_conserve_flux,
                 zip(
                     repeat(self.spec_wavs),
                     vac_redshifted_wavs,
