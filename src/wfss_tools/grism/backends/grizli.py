@@ -517,6 +517,79 @@ class GrizliBeamBackend(SpectralDataModel):
         self._csc_indices: NDArray[np.int32] | None = None
         self._last_out_key: tuple[int, tuple[int, ...], tuple[int, ...]] | None = None
 
+    @classmethod
+    def _from_config(
+        cls,
+        config: dict[str, Any],
+        beam_path: PathLike | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        """
+        Construct a `GrizliBeamBackend` from a parsed config.
+
+        Parameters
+        ----------
+        config : dict
+            Parsed TOML configuration dictionary.
+        beam_path : PathLike, optional
+            Path to the ``*beams.fits`` file when ``beams`` is not supplied
+            explicitly in ``kwargs``.
+        **kwargs : dict
+            Optional overrides (``beams``, ``multibeam_kwargs``,
+            ``bad_pa_threshold``, ``pline``).
+
+        Returns
+        -------
+        Self
+            An initialised `GrizliBeamBackend` instance.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``beams`` is ``None`` or points to a non-existent file.
+        """
+        grism_cfg = config.get("grism", {})
+        backend_cfg = config.get("backend", {})
+
+        field_name = grism_cfg.get("field_name")
+        eff_mb_kwargs: dict[str, Any] = {}
+        if field_name:
+            eff_mb_kwargs["group_name"] = field_name
+        eff_mb_kwargs = recursive_merge(
+            eff_mb_kwargs, grism_cfg.get("multibeam_kwargs", {})
+        )
+        eff_mb_kwargs = recursive_merge(
+            eff_mb_kwargs, backend_cfg.get("multibeam_kwargs", {})
+        )
+        eff_mb_kwargs = recursive_merge(
+            eff_mb_kwargs, kwargs.pop("multibeam_kwargs", None) or {}
+        )
+
+        if "bad_pa_threshold" in kwargs:
+            eff_pa = kwargs.pop("bad_pa_threshold")
+        elif "bad_pa_threshold" in backend_cfg:
+            eff_pa = backend_cfg["bad_pa_threshold"]
+        else:
+            eff_pa = grism_cfg.get("bad_pa_threshold", 1.6)
+
+        eff_pline = kwargs.pop(
+            "pline",
+            backend_cfg.get("pline", grism_cfg.get("pline", DEFAULT_PLINE)),
+        )
+        beams = kwargs.pop("beams", beam_path)
+        if beams is None or (
+            isinstance(beams, (str, PathLike)) and not Path(beams).is_file()
+        ):
+            raise FileNotFoundError(f"Aligned beams file does not exist: {beams}")
+
+        return cls(
+            beams=beams,
+            multibeam_kwargs=eff_mb_kwargs,
+            bad_pa_threshold=eff_pa,
+            pline=eff_pline,
+            beam_path=beam_path,
+        )
+
     # ---------------------------------------------------------------------
     # Observed 1D vectors
     # ---------------------------------------------------------------------
@@ -618,6 +691,140 @@ class GrizliBeamBackend(SpectralDataModel):
             dispersed footprint.
         """
         return self._region_nnz > 0
+
+    @property
+    def supports_sparse(self) -> bool:
+        """Whether this backend implements `build_weighted_csc`."""
+        return True
+
+    @property
+    def background_pedestal(self) -> float:
+        """Additive pedestal applied during NNLS background fitting."""
+        return 0.04
+
+    @property
+    def wavelength_intervals(self) -> list[tuple[float, float]]:
+        """
+        Observed-frame wavelength intervals with non-zero throughput.
+
+        Returns
+        -------
+        list of tuple of float
+            Merged ``(lam_min, lam_max)`` intervals in Angstroms.
+        """
+        raw_intervals: list[tuple[float, float]] = []
+        for beam in self.mb.beams:
+            b = beam.beam
+            lam = np.asarray(b.lam_beam, dtype=np.float64)
+            sens = np.asarray(b.sensitivity_beam, dtype=np.float64)
+            active = (sens > 0.0) & np.isfinite(lam)
+            if np.any(active):
+                raw_intervals.append(
+                    (float(np.min(lam[active])), float(np.max(lam[active])))
+                )
+
+        if not raw_intervals:
+            return []
+
+        raw_intervals.sort(key=lambda x: x[0])
+        merged: list[tuple[float, float]] = [raw_intervals[0]]
+        for lo, hi in raw_intervals[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi:
+                merged[-1] = (prev_lo, max(prev_hi, hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    @property
+    def default_spec_wavs(self) -> NDArray[np.floating]:
+        """
+        Compute the default observed-frame template wavelength grid.
+
+        Uses a 2x-oversampled median trace dispersion step across active
+        pixels, padded by two steps on either end. Falls back to
+        ``np.arange(10000.0, 23000.0, 22.5)`` Angstroms if no active
+        trace pixels exist.
+
+        Returns
+        -------
+        ndarray of float, shape (n_wavs,)
+            The observed-frame wavelength grid in Angstroms.
+        """
+        intervals = self.wavelength_intervals
+        diff_chunks: list[NDArray[np.float64]] = []
+        for beam in self.mb.beams:
+            b = beam.beam
+            lam = np.asarray(b.lam_beam, dtype=np.float64)
+            sens = np.asarray(b.sensitivity_beam, dtype=np.float64)
+            active = (sens > 0.0) & np.isfinite(lam)
+            if np.count_nonzero(active) > 1:
+                diffs = np.diff(np.sort(lam[active]))
+                pos_diffs = diffs[diffs > 0.0]
+                if len(pos_diffs) > 0:
+                    diff_chunks.append(pos_diffs)
+
+        if not intervals or not diff_chunks:
+            return np.arange(10000.0, 23000.0, 22.5, dtype=np.float64)
+
+        dlam = float(np.median(np.concatenate(diff_chunks)))
+        step = max(dlam / 2.0, 1.0)
+        lo_pad = max(0.0, min(lo for lo, _ in intervals) - 2.0 * step)
+        hi_pad = max(hi for _, hi in intervals) + 2.0 * step
+        return np.arange(lo_pad, hi_pad + 0.5 * step, step, dtype=np.float64)
+
+    @property
+    def reference_wcs(self) -> WCS:
+        """
+        Get the reference astrometric WCS from the first direct cutout.
+
+        Returns
+        -------
+        WCS
+            The astrometric WCS of the first beam's direct image.
+
+        Raises
+        ------
+        RuntimeError
+            If the `MultiBeam` instance contains no beams.
+        """
+        if not self.mb.beams:
+            raise RuntimeError("No beams available to determine `reference_wcs`.")
+        return self.mb.beams[0].direct.wcs
+
+    @property
+    def reference_shape(self) -> tuple[int, int]:
+        """
+        Get the reference direct image shape from the first cutout.
+
+        Returns
+        -------
+        tuple of int
+            The ``(ny, nx)`` dimensions of the first beam's direct image.
+
+        Raises
+        ------
+        RuntimeError
+            If the `MultiBeam` instance contains no beams.
+        """
+        if not self.mb.beams:
+            raise RuntimeError("No beams available to determine `reference_shape`.")
+        return tuple(int(s) for s in self.mb.beams[0].direct.sh)
+
+    @property
+    def reference_seg_map(self) -> NDArray[np.integer] | None:
+        """
+        Get the direct-frame segmentation map from the first cutout.
+
+        Returns
+        -------
+        ndarray of int or None
+            The 2D integer segmentation map of the first beam, or
+            ``None`` if no beams are present.
+        """
+        if not self.mb.beams:
+            return None
+        return np.asarray(self.mb.beams[0].beam.seg)
 
     # ---------------------------------------------------------------------
     # Fit preparation & sparse trace/CSR precomputation
