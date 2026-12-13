@@ -7,12 +7,15 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import h5py
 import numpy as np
 from astropy.wcs import WCS
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
 
 __all__ = ["LineModelData", "SpectralDataModel"]
 
@@ -134,6 +137,149 @@ class SpectralDataModel(ABC):
         """The target Declination in degrees."""
 
     # ---------------------------------------------------------------------
+    # Instrument capability, coverage, pedestal, and reference geometry
+    # ---------------------------------------------------------------------
+    @property
+    def supports_sparse(self) -> bool:
+        """Whether this backend implements `build_weighted_csc`."""
+        return False
+
+    @property
+    def active_region_mask(self) -> NDArray[np.bool_] | None:
+        """
+        A mask of spatial regions with non-zero footprint, or ``None``.
+        """
+        return None
+
+    @property
+    def wavelength_intervals(self) -> list[tuple[float, float]] | None:
+        """
+        Observed-frame wavelength intervals covered by the backend.
+
+        Returns
+        -------
+        list of tuple of float or None
+            Merged ``(lam_min, lam_max)`` intervals in Angstroms, or
+            ``None`` if wavelength coverage is not specified.
+        """
+        return None
+
+    def covers_wavelength(
+        self, obs_wave: float | ArrayLike
+    ) -> bool | NDArray[np.bool_]:
+        """
+        Check if observed-frame wavelength(s) fall within backend coverage.
+
+        Parameters
+        ----------
+        obs_wave : float or array_like of float
+            Observed-frame wavelength(s) in Angstroms.
+
+        Returns
+        -------
+        bool or ndarray of bool
+            ``True`` for wavelengths falling inside at least one interval
+            in `wavelength_intervals` (or always ``True`` when
+            `wavelength_intervals` is ``None``). Returns a scalar ``bool``
+            for scalar input.
+        """
+        intervals = self.wavelength_intervals
+        is_scalar = np.ndim(obs_wave) == 0
+        arr = np.atleast_1d(np.asarray(obs_wave, dtype=np.float64))
+
+        if intervals is None:
+            covered = np.ones(arr.shape, dtype=bool)
+        elif len(intervals) == 0:
+            covered = np.zeros(arr.shape, dtype=bool)
+        else:
+            covered = np.zeros(arr.shape, dtype=bool)
+            for lo, hi in intervals:
+                covered |= (arr >= lo) & (arr <= hi)
+
+        if is_scalar:
+            return bool(covered.item())
+        return covered
+
+    @property
+    def default_spec_wavs(self) -> NDArray[np.floating] | None:
+        """
+        The default observed-frame template wavelength grid in Angstroms.
+
+        In general, this should be implemented by subclasses. The default
+        wavelength spacing of 22.5 Angstroms is an approximate 2x
+        oversampling of the JWST/NIRISS trace.
+
+        Returns
+        -------
+        ndarray of float or None
+            A uniform 22.5 Angstroms grid spanning `wavelength_intervals`
+            if defined, otherwise ``None``.
+        """
+        intervals = self.wavelength_intervals
+        if not intervals:
+            return None
+        lo = min(a for a, _ in intervals)
+        hi = max(b for _, b in intervals)
+        step = 22.5
+        return np.arange(lo, hi + 0.5 * step, step, dtype=np.float64)
+
+    @property
+    def resolution_curve(self) -> NDArray[np.floating] | None:
+        """
+        Optional two-column ``(wavelength, R)`` spectral resolution curve.
+        """
+        return None
+
+    @property
+    def background_pedestal(self) -> float:
+        """Additive pedestal applied during NNLS background fitting."""
+        return 0.0
+
+    @property
+    def reference_wcs(self) -> WCS:
+        """
+        Reference astrometric WCS used to align ancillary direct imaging.
+
+        Returns
+        -------
+        WCS
+            Target astrometric WCS for direct-image alignment.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend subclass does not define a reference WCS.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not define `reference_wcs`."
+        )
+
+    @property
+    def reference_shape(self) -> tuple[int, int]:
+        """
+        Reference ``(ny, nx)`` image shape matching `reference_wcs`.
+
+        Returns
+        -------
+        tuple of int
+            Target image dimensions ``(ny, nx)``.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend subclass does not define a reference image
+            shape.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not define `reference_shape`."
+        )
+
+    @property
+    def reference_seg_map(self) -> NDArray[np.integer] | None:
+        """Optional 2D segmentation map aligned to `reference_wcs`."""
+        return None
+
+    # ---------------------------------------------------------------------
     # Fit preparation & forward modelling
     # ---------------------------------------------------------------------
     @abstractmethod
@@ -208,6 +354,54 @@ class SpectralDataModel(ABC):
             ``cpu_count < 0`` uses all CPUs. By default ``1``.
         """
 
+    def build_weighted_csc(
+        self,
+        model_spectra: NDArray[np.floating],
+        keep_mask: NDArray[np.bool_] | None = None,
+        cpu_count: int = 1,
+        weight_by_sivar: bool = True,
+        normalise_cols: bool = True,
+        include_nuisance: bool = True,
+    ) -> tuple[sp.csc_matrix, NDArray[np.float64], NDArray[np.bool_]]:
+        """
+        Disperse templates directly into a sparse CSC design matrix.
+
+        Parameters
+        ----------
+        model_spectra : ndarray of float, shape (n_regions, n_samples, n_wavs)
+            Template spectra per spatial region.
+        keep_mask : ndarray of bool, shape (n_regions, n_samples), optional
+            Boolean mask specifying which templates to forward-model, by
+            default ``None``.
+        cpu_count : int, optional
+            Number of worker threads or processes, by default ``1``.
+        weight_by_sivar : bool, optional
+            Multiply entries by `sivar`, by default ``True``.
+        normalise_cols : bool, optional
+            L2-normalise columns to unit norm, by default ``True``.
+        include_nuisance : bool, optional
+            Prepend nuisance basis columns ahead of templates, by default
+            ``True``.
+
+        Returns
+        -------
+        X_csc : scipy.sparse.csc_matrix, shape (n_active, n_ok)
+            Sparse CSC design matrix.
+        col_norms : ndarray of float, shape (n_ok,)
+            Pre-normalisation L2 column norms.
+        full_ok_mask : ndarray of bool, shape (n_total_cols,)
+            Boolean mask mapping ``X_csc`` columns back to the full
+            coefficients.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend subclass does not support sparse CSC assembly.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement `build_weighted_csc()`."
+        )
+
     def apply_nuisance_coeffs(self, nuisance_coeffs: NDArray[np.floating]) -> None:
         """
         Store fitted nuisance parameters on the underlying data object.
@@ -251,6 +445,126 @@ class SpectralDataModel(ABC):
         """
 
     @classmethod
+    def _resolve_backend_cls(cls, backend_type: str) -> type[SpectralDataModel]:
+        """
+        Look up a registered backend class.
+
+        This also lazily imports any built-in modules if needed.
+
+        Parameters
+        ----------
+        backend_type : str
+            Registered backend identifier (e.g. ``"grizli_multibeam"``).
+
+        Returns
+        -------
+        type of SpectralDataModel
+            The resolved backend class.
+
+        Raises
+        ------
+        ImportError
+            If the built-in module for ``backend_type`` cannot be
+            imported due to missing optional dependencies.
+        ValueError
+            If ``backend_type`` is not registered in
+            `SpectralDataModel._registry`.
+        """
+        if backend_type not in cls._registry and backend_type in cls._builtin_backends:
+            module_path, extra_name = cls._builtin_backends[backend_type]
+            try:
+                importlib.import_module(module_path)
+            except ImportError as exc:
+                extra_hint = (
+                    " Install the optional dependency with "
+                    f"`pip install wfss-tools[{extra_name}]`."
+                    if extra_name
+                    else ""
+                )
+                raise ImportError(
+                    f"Cannot load `backend_type` '{backend_type}': failed to import "
+                    f"'{module_path}'.{extra_hint}"
+                ) from exc
+        if backend_type not in cls._registry:
+            raise ValueError(
+                f"Unknown `backend_type` '{backend_type}'. "
+                f"Registered backends: {list(cls._registry.keys())}"
+            )
+        return cls._registry[backend_type]
+
+    @classmethod
+    def _from_config(cls, config: dict[str, Any], **kwargs: Any) -> Self:
+        """
+        Construct an instance of this backend subclass from a config.
+
+        Parameters
+        ----------
+        config : dict
+            Parsed TOML configuration dictionary.
+        **kwargs : dict, optional
+            Additional backend-specific construction keyword arguments.
+
+        Returns
+        -------
+        Self
+            An initialised backend subclass instance.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend subclass does not implement ``_from_config()``.
+        """
+        raise NotImplementedError(
+            f"{cls.__name__} does not implement `_from_config()`."
+        )
+
+    @classmethod
+    def from_config(
+        cls,
+        config: dict[str, Any],
+        backend_type: str | None = None,
+        **kwargs: Any,
+    ) -> SpectralDataModel:
+        """
+        Construct a registered backend subclass from a config dictionary.
+
+        Parameters
+        ----------
+        config : dict
+            Parsed TOML configuration dictionary.
+        backend_type : str, optional
+            Explicit backend identifier overriding
+            ``config["backend"]["type"]`` and
+            ``config["grism"]["backend"]``, by default ``None``.
+        **kwargs : dict, optional
+            Additional keyword arguments forwarded to the backend's
+            ``_from_config`` constructor.
+
+        Returns
+        -------
+        SpectralDataModel
+            An initialised backend subclass instance.
+
+        Raises
+        ------
+        ImportError
+            If the requested built-in backend requires missing optional
+            dependencies.
+        ValueError
+            If the resolved ``backend_type`` is not registered.
+        NotImplementedError
+            If the resolved backend class does not implement
+            ``_from_config()``.
+        """
+        eff_type = backend_type
+        if eff_type is None:
+            eff_type = config.get("backend", {}).get(
+                "type", config.get("grism", {}).get("backend", "grizli_multibeam")
+            )
+        backend_cls = cls._resolve_backend_cls(str(eff_type))
+        return backend_cls._from_config(config, **kwargs)
+
+    @classmethod
     def load_from_hdf5(cls, group: h5py.Group) -> SpectralDataModel:
         """
         Reconstruct the appropriate registered backend subclass from HDF5.
@@ -274,27 +588,7 @@ class SpectralDataModel(ABC):
         backend_type = group.attrs["backend_type"]
         if isinstance(backend_type, bytes):
             backend_type = backend_type.decode("utf-8")
-        if backend_type not in cls._registry and backend_type in cls._builtin_backends:
-            module_path, extra_name = cls._builtin_backends[backend_type]
-            try:
-                importlib.import_module(module_path)
-            except ImportError as exc:
-                extra_hint = (
-                    " Install the optional dependency with "
-                    f"`pip install wfss-tools[{extra_name}]`."
-                    if extra_name
-                    else ""
-                )
-                raise ImportError(
-                    f"Cannot load `backend_type` '{backend_type}': failed to import "
-                    f"'{module_path}'.{extra_hint}"
-                ) from exc
-        if backend_type not in cls._registry:
-            raise ValueError(
-                f"Unknown `backend_type` '{backend_type}'. "
-                f"Registered backends: {list(cls._registry.keys())}"
-            )
-        return cls._registry[backend_type].from_hdf5(group)
+        return cls._resolve_backend_cls(backend_type).from_hdf5(group)
 
     # ---------------------------------------------------------------------
     # Optional instrument-specific post-processing
