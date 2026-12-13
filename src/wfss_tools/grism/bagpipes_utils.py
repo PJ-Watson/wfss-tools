@@ -93,8 +93,9 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         TODO: Inlcude this explanation somewhere
         Why not cache spectra when generating the model atlas? bagpipes
-        speed depends on the spectral resolution. Broad and medium band photometry
-        is much faster than for a 2x oversampled NIRISS spectrum.
+        speed depends on the spectral resolution. Broad and medium band
+        photometry is much faster than for a 2x oversampled NIRISS
+        spectrum.
     veldisp : float, optional
         The velocity dispersion of the model galaxy in km/s, by default
         ``50``.
@@ -103,13 +104,17 @@ class BagpipesTemplateSampler(TemplateSampler):
         Angstroms. By default, this is set to
         ``np.arange(10000.0, 23000.0, 22.5)``, covering the full range of
         JWST/NIRISS.
-    apply_R_curve : bool, optional
-        Implement the variable spectral resolution of the JWST/NIRISS
-        grisms when generating spectra, even if not in the original model
-        components. By default ``False``.
+    r_curve : ndarray of float or bool, shape (n_pts, 2), optional
+        Optional override for ``fit_instructions["R_curve"]`` when
+        generating spectra. If ``None`` (default), any ``"R_curve"`` entry
+        already present in ``fit_instructions`` is preserved unchanged. If
+        a 2D ``(wavelength, R)`` array is supplied, it replaces any
+        existing ``"R_curve"``. If ``False``, any existing ``"R_curve"``
+        entry is removed.
     """
 
     sampler_type: str = "bagpipes"
+    line_name_key: str = "cloudy"
 
     def __init__(
         self,
@@ -121,7 +126,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         cache_all_spectra: bool = True,
         veldisp: float = 50,
         spec_wavs: NDArray[np.floating] | None = None,
-        apply_R_curve: bool = False,
+        r_curve: NDArray[np.floating] | bool | None = None,
     ):
 
         super().__init__(n_regions=len(posterior_ids), seed=seed)
@@ -150,8 +155,19 @@ class BagpipesTemplateSampler(TemplateSampler):
                 "order to initialise an instance of this class."
             )
 
-        if apply_R_curve:
-            self.add_niriss_R_curve(self.fit_instructions)
+        if r_curve is not None:
+            if isinstance(r_curve, bool):
+                if r_curve:
+                    raise ValueError(
+                        "Pass a 2D (wavelength, R) array to `r_curve`, `False` to "
+                        "remove an existing curve, or `None` to keep "
+                        "`fit_instructions` unchanged."
+                    )
+                self.fit_instructions = dict(self.fit_instructions)
+                self.fit_instructions.pop("R_curve", None)
+            else:
+                self.fit_instructions = dict(self.fit_instructions)
+                self.fit_instructions["R_curve"] = np.asarray(r_curve)
 
         self.veldisp = veldisp
 
@@ -865,34 +881,6 @@ class BagpipesTemplateSampler(TemplateSampler):
             fit_instructions = eval(fit_info_str)
 
         return fit_instructions
-
-    @staticmethod
-    def add_niriss_R_curve(
-        fit_instructions: dict, wav_sampling: float = 100, wav_increment: float = 94
-    ) -> None:
-        """
-        Add the NIRISS spectral resolution curve to the model components.
-
-        The input is modified in place.
-
-        Parameters
-        ----------
-        fit_instructions : dict
-            A dictionary containing information about the model to be
-            generated.
-        wav_sampling : float, optional
-            The wavelength sampling of the R curve in Angstroms, by
-            default ``100``.
-        wav_increment : float, optional
-            The wavelength increment over 2 pixels, which determines the
-            spectral resolution of JWST/NIRISS. By default this is set to
-            ``94`` Angstroms, which is approximately the value for the 1st
-            order spectra in both grisms at the centre of the detector.
-        """
-
-        if not ("R_curve" in fit_instructions.keys()):
-            wavs = np.arange(0.5e4, 3e4, wav_sampling)
-            fit_instructions["R_curve"] = np.c_[wavs, wavs / wav_increment]
 
     # Cache the model seeds in self
     # e.g. calling `self.sample_spec_from_iter(iter_seed, posterior_id)`

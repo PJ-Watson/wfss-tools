@@ -18,6 +18,7 @@ CLOUDY_LINE_MAP = [
             "H  1  1.87510m",
         ],
         "grizli": "PaA",
+        "name": "PaA",
         "wave": 18756.3,
     },
     {
@@ -25,6 +26,7 @@ CLOUDY_LINE_MAP = [
             "H  1  1.28181m",
         ],
         "grizli": "PaB",
+        "name": "PaB",
         "wave": 12821.7,
     },
     {
@@ -32,6 +34,7 @@ CLOUDY_LINE_MAP = [
             "H  1  1.09381m",
         ],
         "grizli": "PaG",
+        "name": "PaG",
         "wave": 10941.2,
     },
     {
@@ -39,6 +42,7 @@ CLOUDY_LINE_MAP = [
             "H  1  1.00494m",
         ],
         "grizli": "PaD",
+        "name": "PaD",
         "wave": 10052.2,
     },
     # Balmer Series
@@ -49,11 +53,13 @@ CLOUDY_LINE_MAP = [
             "N  2  6548.05A",
         ],
         "grizli": "Ha",
+        "name": "Ha",
         "wave": 6564.697,
     },
     {
         "cloudy": ["H  1  4861.32A"],
         "grizli": "Hb",
+        "name": "Hb",
         "wave": 4862.738,
     },
     # {
@@ -72,6 +78,7 @@ CLOUDY_LINE_MAP = [
             "O  3  5006.84A",
         ],
         "grizli": "OIII-5007",
+        "name": "OIII-5007",
         "wave": 5008.240,
     },
     {
@@ -79,11 +86,13 @@ CLOUDY_LINE_MAP = [
             "O  3  4958.91A",
         ],
         "grizli": "OIII-4959",
+        "name": "OIII-4959",
         "wave": 4960.295,
     },
     {
         "cloudy": ["O  3  4363.21A"],
         "grizli": "OIII-4363",
+        "name": "OIII-4363",
         "wave": 4364.436,
     },
     {
@@ -92,6 +101,7 @@ CLOUDY_LINE_MAP = [
             "O  2  3728.81A",
         ],
         "grizli": "OII",
+        "name": "OII",
         "wave": 3728.48,
     },
     # Sulphur
@@ -100,6 +110,7 @@ CLOUDY_LINE_MAP = [
             "S  3  9530.62A",
         ],
         "grizli": "SIII-9530",
+        "name": "SIII-9530",
         "wave": 9530.62,
     },
     {
@@ -107,6 +118,7 @@ CLOUDY_LINE_MAP = [
             "S  3  9068.62A",
         ],
         "grizli": "SIII-9068",
+        "name": "SIII-9068",
         "wave": 9068.62,
     },
     {
@@ -115,6 +127,7 @@ CLOUDY_LINE_MAP = [
             "S  2  6716.44A",
         ],
         "grizli": "SII",
+        "name": "SII",
         "wave": 6725.48,
     },
     {
@@ -122,6 +135,7 @@ CLOUDY_LINE_MAP = [
             "S  3  6312.06A",
         ],
         "grizli": "SIII-6314",
+        "name": "SIII-6314",
         "wave": 6313.81,
     },
     # Helium
@@ -130,6 +144,7 @@ CLOUDY_LINE_MAP = [
             "Blnd  1.08302m",
         ],
         "grizli": "HeI-1083",
+        "name": "HeI-1083",
         "wave": 10830.3,
     },
     {
@@ -137,6 +152,7 @@ CLOUDY_LINE_MAP = [
             "Blnd  5875.66A",
         ],
         "grizli": "HeI-5877",
+        "name": "HeI-5877",
         "wave": 5877.249,
     },
     {
@@ -144,6 +160,7 @@ CLOUDY_LINE_MAP = [
             "He 1  3888.64A",
         ],
         "grizli": "HeI-3889",
+        "name": "HeI-3889",
         "wave": 3889.75,
     },
     {
@@ -151,6 +168,7 @@ CLOUDY_LINE_MAP = [
             "Ne 3  3868.76A",
         ],
         "grizli": "NeIII-3867",
+        "name": "NeIII-3867",
         "wave": 3869.87,
     },
 ]

@@ -427,9 +427,6 @@ class GrizliTemplateSampler(TemplateSampler):
         Angstroms. By default, this is set to
         ``np.arange(10000.0, 23000.0, 22.5)``, covering the full range of
         JWST/NIRISS.
-    apply_R_curve : bool, optional
-        Retained for interface compatibility with `TemplateSampler`
-        subclasses, by default ``False``.
     redshift : float, optional
         The redshift at which the templates are evaluated and redshifted,
         by default ``0``.
@@ -449,7 +446,6 @@ class GrizliTemplateSampler(TemplateSampler):
         cache_all_spectra: bool = True,
         veldisp: float = 50,
         spec_wavs: NDArray[np.floating] | None = None,
-        apply_R_curve: bool = False,
         redshift: float = 0,
         apply_IGM: bool = True,
     ):
