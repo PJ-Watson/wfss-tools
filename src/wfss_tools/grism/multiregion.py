@@ -32,10 +32,7 @@ from wfss_tools.grism.samplers import (
     dumps_numpy_json,
     loads_numpy_json,
 )
-from wfss_tools.grism.specgen import (
-    CLOUDY_LINE_MAP,
-    check_coverage,
-)
+from wfss_tools.grism.specgen import CLOUDY_LINE_MAP
 from wfss_tools.sed.core_2d import SEDFitResult
 from wfss_tools.utils import (
     LINE_UP,
@@ -288,12 +285,13 @@ class MultiRegionFit:
         else:
             raise TypeError("Cannot import config; expected dict or PathLike.")
 
+        self.config = cfg
         self.root_dir = Path(cfg.get("files", {}).get("root_dir", "/"))
         self.out_dir = self.root_dir / cfg.get("files", {}).get("out_dir", ".")
         self.out_dir.mkdir(exist_ok=True, parents=True)
 
         grism_cfg = cfg.get("grism", {})
-        self.field_name = grism_cfg["field_name"]
+        self.field_name = grism_cfg.get("field_name", "")
 
         default_multib_kwargs = {
             "min_mask": 0.0,
@@ -338,41 +336,24 @@ class MultiRegionFit:
 
     def _build_default_data_model(self) -> SpectralDataModel:
         """
-        Construct a `GrizliBeamBackend` when no explicit backend is given.
+        Construct the default `SpectralDataModel` backend from a config.
 
-        For now, this is the default mode of operation, but this will be
-        revisited once the RomanWFI backend and disperser model are
-        implemented.
+        Selects the backend from ``config["backend"]["type"]`` or
+        ``config["grism"]["backend"]`` (defaulting to
+        ``"grizli_multibeam"`` for now, to be revisited once the RomanWFI
+        backend and disperser model are implemented).
 
         Returns
         -------
         SpectralDataModel
-            An initialised `GrizliBeamBackend` wrapping ``self.beam_path``.
-
-        Raises
-        ------
-        FileNotFoundError
-            If ``self.beam_path`` is ``None`` or does not exist on disk.
+            An initialised observational data backend.
         """
-        try:
-            from wfss_tools.grism.backends.grizli import GrizliBeamBackend
-        except ImportError as exc:
-            raise ImportError(
-                "`grizli` is required for the default `GrizliBeamBackend`. "
-                "Install it with `pip install wfss-tools[grizli]`, or pass an "
-                "explicit `data_model` to `MultiRegionFit`."
-            ) from exc
-
-        if self.beam_path is None or not self.beam_path.is_file():
-            raise FileNotFoundError(
-                f"Aligned beams file does not exist: {self.beam_path}"
-            )
-        return GrizliBeamBackend(
-            beams=self.beam_path,
+        return SpectralDataModel.from_config(
+            self.config,
+            beam_path=self.beam_path,
             multibeam_kwargs=self.multibeam_kwargs,
             bad_pa_threshold=self.grism_fit_kwargs.get("bad_pa_threshold", 1.6),
             pline=self.grism_fit_kwargs.get("pline", DEFAULT_PLINE),
-            beam_path=self.beam_path,
         )
 
     def load_inputs(
@@ -488,7 +469,7 @@ class MultiRegionFit:
 
     @property
     def _supports_sparse_csc(self) -> bool:
-        return hasattr(self.data_model, "build_weighted_csc")
+        return bool(getattr(self.data_model, "supports_sparse", False))
 
     def _allocate_dense_buffer(
         self,
@@ -953,12 +934,15 @@ class MultiRegionFit:
         nnls_tol_arr = np.atleast_1d(nnls_tol).astype(float)
         two_stage = (len(nnls_iters_arr) > 1) or (len(nnls_tol_arr) > 1)
 
+        # Prioritise sampler wavelengths
         if spec_wavs is None:
-            spec_wavs = getattr(
-                self.template_sampler,
-                "spec_wavs",
-                np.arange(10000.0, 23000.0, 22.5),
-            )
+            spec_wavs = getattr(self.template_sampler, "spec_wavs", None)
+        # Fallback to data model default
+        if spec_wavs is None:
+            spec_wavs = self.data_model.default_spec_wavs
+        # NIRISS last resort fallback
+        if spec_wavs is None:
+            spec_wavs = np.arange(10000.0, 23000.0, 22.5)
         self.spec_wavs = np.asarray(spec_wavs, dtype=np.float64)
         self.seed = int(seed)
         self.fit_bg = bool(fit_background)
@@ -991,8 +975,8 @@ class MultiRegionFit:
             bad_pa_threshold=bad_pa_threshold,
         )
 
-        # Allow for background fitting by including an offset
-        pedestal = 0.04 if self.fit_bg else 0.0
+        # Allow for background fitting by including a backend-defined offset
+        pedestal = float(self.data_model.background_pedestal) if self.fit_bg else 0.0
         self.pedestal = pedestal
 
         sci = self.data_model.sci
@@ -1738,16 +1722,22 @@ class MultiRegionFit:
         tmpl_errs = self.coeffs_errs[self.temp_offset :]
         nz_tmpl = (tmpl_coeffs != 0.0).reshape(self.n_regions, self._n_spec_per_region)
 
+        line_key = getattr(self.template_sampler, "line_name_key", "cloudy")
         evaluated_lines: list[LineModelData] = []
         for l_v in tqdm(
             use_lines,
             desc="Generating emission line maps",
             total=len(use_lines),
         ):
-            if not check_coverage(l_v["wave"] * (1.0 + self.obj_z)):
+            if not self.data_model.covers_wavelength(l_v["wave"] * (1.0 + self.obj_z)):
                 continue
 
-            self.template_sampler.gen_emline_spectra(emline=l_v["cloudy"])
+            # Run through all the possible names (so far)
+            emline_arg = l_v.get(
+                line_key,
+                l_v.get("cloudy", l_v.get("name", l_v.get("grizli"))),
+            )
+            self.template_sampler.gen_emline_spectra(emline=emline_arg)
             emline_spectra = np.asarray(
                 self.template_sampler.model_emline_spectra, dtype=float_dtype
             ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
@@ -1785,7 +1775,7 @@ class MultiRegionFit:
 
             evaluated_lines.append(
                 LineModelData(
-                    name=str(l_v["grizli"]),
+                    name=str(l_v.get("name", l_v.get("grizli"))),
                     rest_wave=float(l_v["wave"]),
                     cont_model=masked_contf,
                     neb_model=masked_nebularf,

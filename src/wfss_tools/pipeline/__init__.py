@@ -37,6 +37,7 @@ __all__ = list(_LAZY_IMPORTS.keys())
 
 
 def __getattr__(name: str) -> Any:
+    """Lazily import public pipeline symbols on first attribute access."""
     if name in _LAZY_IMPORTS:
         module = importlib.import_module(_LAZY_IMPORTS[name])
         value = getattr(module, name)
@@ -46,4 +47,5 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List public module attributes including lazy pipeline exports."""
     return sorted(set(globals()) | set(__all__))
