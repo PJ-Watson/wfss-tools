@@ -93,8 +93,8 @@ def seg_slice(
         if x_width > y_width:
             y_pad = (x_width - y_width) // 2 + padding
             x_pad = padding
-        elif x_width > y_width:
-            x_pad = (x_width - y_width) // 2 + padding
+        elif y_width > x_width:
+            x_pad = (y_width - x_width) // 2 + padding
             y_pad = padding
 
     new_idxs = (

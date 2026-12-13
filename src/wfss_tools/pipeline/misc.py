@@ -1,5 +1,6 @@
 """Additional functions used in the pipeline."""
 
+import inspect
 from os import PathLike
 from pathlib import Path
 
@@ -371,6 +372,8 @@ def regen_catalogue(
         Source catalogue.
     """
 
+    from grizli import utils
+
     if log:
         frame = inspect.currentframe()
         utils.log_function_arguments(
@@ -383,7 +386,6 @@ def regen_catalogue(
 
     #     )
     import sep
-    from grizli import utils
 
     # try:
     #     import sep_pjw as sep
@@ -879,7 +881,7 @@ def regen_catalogue(
     # Exposure footprints
     # --------------------
     if (exposure_footprints is not None) & ("ra" in tab.colnames):
-        tab["nexp"] = catalog_exposure_overlaps(
+        tab["nexp"] = prep.catalog_exposure_overlaps(
             tab["ra"], tab["dec"], exposure_footprints=exposure_footprints
         )
 

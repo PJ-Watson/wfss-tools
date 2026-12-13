@@ -10,6 +10,8 @@ from pathlib import Path
 import astropy
 import numpy as np
 
+from wfss_tools.utils import recursive_merge
+
 __all__ = [
     "stsci_det1",
     "run_det1",

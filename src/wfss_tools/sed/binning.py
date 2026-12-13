@@ -664,6 +664,8 @@ def bin_and_save(
         )
     else:
 
+        use_hex = bin_scheme == "hexbin" or bin_scheme != "vorbin"
+
         bin_labels, nbins, bin_sn, bin_inv = constrained_adaptive(
             signal=signal,
             noise=noise,

@@ -278,7 +278,7 @@ def separate_oned_spectra(mb: MultiBeam, tfit: dict | None = None) -> fits.HDULi
                     )
                     out = _mb.oned_spectrum_to_hdu(tfit=_tfit)
                 else:
-                    _mb.oned_spectrum_to_hdu()
+                    out = _mb.oned_spectrum_to_hdu()
                 out[-1].header["EXTVER"] = pa
                 out[-1].header["FILTER"] = _mb.beams[0].grism.filter
                 new_hdul.append(out[-1])
