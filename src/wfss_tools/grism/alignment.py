@@ -14,7 +14,10 @@ from wfss_tools.sed.binning import bin_and_save
 from wfss_tools.utils import recursive_merge
 
 if TYPE_CHECKING:
+    from astropy.wcs import WCS
     from grizli.multifit import MultiBeam
+
+    from wfss_tools.grism.backends.base import SpectralDataModel
 
 __all__ = ["BeamAligner"]
 
@@ -56,7 +59,7 @@ class BeamAligner:
         `~wfss_tools.grism.utils.gen_stacked_beams`.
     multibeam_kwargs : dict | None, optional
         Additional parameters to pass through to
-        `grizli.multifit.MultiBeam`.
+        `grizli.multifit.MultiBeam`, if used.
     binning_kwargs : dict | None, optional
         Additional parameters to pass through to
         `~wfss_tools.sed.binning.bin_and_save`.
@@ -86,6 +89,21 @@ class BeamAligner:
         The directory where aligned beams, cutout images, and binned
         photometry will be written. If ``None`` (default), uses the value
         from ``config`` or defaults to ``<out_dir>/binned_data``.
+    data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+        An optional observational backend providing reference geometry
+        and segmentation maps when aligning without ``*beams.fits``
+        files, by default ``None``.
+    ref_wcs : ~astropy.wcs.WCS | None, optional
+        An explicit target astrometric WCS for direct-image alignment
+        (must be supplied together with ``ref_shape``), by default
+        ``None``.
+    ref_shape : tuple[int, int] | None, optional
+        The explicit target ``(ny, nx)`` image shape matching
+        ``ref_wcs``, by default ``None``.
+    seg_map : ArrayLike | PathLike | None, optional
+        An explicit segmentation map array or FITS filepath used during
+        photometric binning, overriding ``data_model.reference_seg_map``
+        and ``beam_path``, by default ``None``.
     run_all : bool, optional
         If ``True``, the full alignment and binning workflow will run
         automatically on initialisation. By default ``False``.
@@ -107,12 +125,27 @@ class BeamAligner:
         out_dir: PathLike | None = None,
         extractions_dir: PathLike | None = None,
         binned_data_dir: PathLike | None = None,
+        data_model: SpectralDataModel | None = None,
+        ref_wcs: WCS | None = None,
+        ref_shape: tuple[int, int] | None = None,
+        seg_map: ArrayLike | PathLike | None = None,
         run_all: bool = False,
     ):
         args = dict(locals())
         args.pop("self", None)
         args.pop("config", None)
         args.pop("run_all", None)
+        args.pop("data_model", None)
+        args.pop("ref_wcs", None)
+        args.pop("ref_shape", None)
+        args.pop("seg_map", None)
+
+        self.data_model = data_model
+        self.ref_wcs = ref_wcs
+        self.ref_shape = (
+            tuple(int(s) for s in ref_shape) if ref_shape is not None else None
+        )
+        self.seg_map = seg_map
 
         for k, v in args.copy().items():
             if v is None:
@@ -156,9 +189,9 @@ class BeamAligner:
 
         self.field_name = args.get(
             "field_name",
-            config_align.get("field_name", config_grism.get("field_name")),
+            config_align.get("field_name", config_grism.get("field_name", "")),
         )
-        if not self.field_name:
+        if not self.field_name and self.data_model is None and self.ref_wcs is None:
             raise ValueError(
                 "`field_name` must be supplied either directly or in `config`."
             )
@@ -413,16 +446,21 @@ class BeamAligner:
         overwrite: bool = False,
         reproject_method: str | None = None,
         subpixel_sampling: int | None = None,
+        data_model: SpectralDataModel | None = None,
+        ref_wcs: WCS | None = None,
+        ref_shape: tuple[int, int] | None = None,
     ) -> dict:
         """
-        Align photometric images to the direct image in an extracted beam.
+        Align photometric images to a reference astrometric frame.
 
         Parameters
         ----------
         multib : `grizli.multifit.MultiBeam` | None, optional
             The `~grizli.multifit.MultiBeam` object whose first beam is
             used as the astrometric reference. If ``None`` (default),
-            loads from ``self.beam_path`` (or ``self.default_beam_path``).
+            uses ``ref_wcs``/``ref_shape`` or ``data_model`` if supplied,
+            otherwise loads from ``self.beam_path`` (or
+            ``self.default_beam_path``).
         bounding_cutout_kwargs : dict | None, optional
             Any additional parameters to pass through to
             `~wfss_tools.grism.utils.get_bounding_cutout_slice`.
@@ -437,6 +475,15 @@ class BeamAligner:
             The subpixel sampling factor when
             ``reproject_method="subpixel"``. If ``None`` (default), uses
             ``self.subpixel_sampling``.
+        data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+            Backend providing ``reference_wcs`` and ``reference_shape``,
+            by default ``None``.
+        ref_wcs : ~astropy.wcs.WCS | None, optional
+            Explicit target `~astropy.wcs.WCS` (must be paired with
+            ``ref_shape``), by default ``None``.
+        ref_shape : tuple[int, int] | None, optional
+            Explicit target ``(ny, nx)`` shape matching ``ref_wcs``, by
+            default ``None``.
 
         Returns
         -------
@@ -444,19 +491,11 @@ class BeamAligner:
             An updated version of ``self.info_dict`` pointing to the
             realigned images.
         """
+        eff_wcs = ref_wcs if ref_wcs is not None else self.ref_wcs
+        eff_shape = ref_shape if ref_shape is not None else self.ref_shape
+        eff_dm = data_model if data_model is not None else self.data_model
 
-        if multib is None:
-            from grizli.multifit import MultiBeam
-
-            beam_loc = self.beam_path or self.default_beam_path
-            multib = MultiBeam(
-                str(beam_loc),
-                **self.multibeam_kwargs,
-            )
-
-        # Align all images to the new beam
-        self.aligned_info_dict = align_direct_images(
-            multib.beams[0],
+        align_kwargs = dict(
             info_dict=self.info_dict,
             out_dir=self.binned_data_dir / f"{self.obj_id:0>5}",
             bounding_cutout_kwargs=bounding_cutout_kwargs,
@@ -471,6 +510,32 @@ class BeamAligner:
             ),
         )
 
+        if eff_wcs is not None and eff_shape is not None:
+            self.aligned_info_dict = align_direct_images(
+                ref_wcs=eff_wcs,
+                ref_shape=eff_shape,
+                **align_kwargs,
+            )
+        elif eff_dm is not None:
+            self.aligned_info_dict = align_direct_images(
+                eff_dm,
+                **align_kwargs,
+            )
+        else:
+            if multib is None:
+                from grizli.multifit import MultiBeam
+
+                beam_loc = self.beam_path or self.default_beam_path
+                multib = MultiBeam(
+                    str(beam_loc),
+                    **self.multibeam_kwargs,
+                )
+
+            self.aligned_info_dict = align_direct_images(
+                multib.beams[0],
+                **align_kwargs,
+            )
+
         return self.aligned_info_dict
 
     def bin_photometry(
@@ -479,9 +544,11 @@ class BeamAligner:
         beam_path: PathLike | None = None,
         binning_kwargs: dict | None = None,
         overwrite: bool = False,
+        seg_map: ArrayLike | PathLike | None = None,
+        data_model: SpectralDataModel | None = None,
     ) -> Path:
         """
-        Spatially bin the aligned photometry using the beam segmentation map.
+        Spatially bin the aligned photometry using a segmentation map.
 
         Parameters
         ----------
@@ -499,6 +566,13 @@ class BeamAligner:
         overwrite : bool, optional
             If ``True``, regenerate and overwrite any existing binned
             photometry file. By default ``False``.
+        seg_map : ArrayLike | PathLike | None, optional
+            Explicit segmentation map array or FITS path. Overrides
+            ``data_model.reference_seg_map`` and ``beam_path``. By default
+            ``None``.
+        data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+            Backend providing ``reference_seg_map`` when ``seg_map`` is
+            not supplied explicitly, by default ``None``.
 
         Returns
         -------
@@ -524,13 +598,36 @@ class BeamAligner:
                     "before calling `BeamAligner.bin_photometry()`."
                 )
 
-            new_beam_loc = Path(beam_path or self.beam_path or self.default_beam_path)
-            _seg = fits.getdata(new_beam_loc, "SEG")
+            eff_dm = data_model if data_model is not None else self.data_model
+            eff_seg = seg_map if seg_map is not None else self.seg_map
+            used_beam_loc: Path | None = None
+
+            if eff_seg is None:
+                if eff_dm is not None and eff_dm.reference_seg_map is not None:
+                    eff_seg = eff_dm.reference_seg_map
+                else:
+                    used_beam_loc = Path(
+                        beam_path or self.beam_path or self.default_beam_path
+                    )
+                    eff_seg = fits.getdata(used_beam_loc, "SEG")
+
+            if used_beam_loc is None:
+                cand_beam = (
+                    beam_path
+                    or self.beam_path
+                    or (
+                        getattr(eff_dm, "beam_path", None)
+                        if eff_dm is not None
+                        else None
+                    )
+                )
+                if cand_beam is not None:
+                    used_beam_loc = Path(cand_beam)
 
             bin_and_save(
                 obj_id=self.obj_id,
                 out_dir=self.binned_data_dir,
-                seg_map=_seg,
+                seg_map=eff_seg,
                 info_dict=info,
                 binned_name=binned_name,
                 **eff_binning_kwargs,
@@ -538,10 +635,11 @@ class BeamAligner:
 
             with fits.open(binned_data_path, mode="update") as hdul:
                 hdul[0].header["OBJID"] = (self.obj_id, "Target object ID")
-                hdul[0].header["BEAMFILE"] = (
-                    str(new_beam_loc),
-                    "Aligned/stacked beams FITS file",
-                )
+                if used_beam_loc is not None:
+                    hdul[0].header["BEAMFILE"] = (
+                        str(used_beam_loc),
+                        "Aligned/stacked beams FITS file",
+                    )
 
         self.binned_data_path = binned_data_path
 
@@ -554,7 +652,7 @@ class BeamAligner:
         overwrite_beams: bool = False,
         overwrite_images: bool = False,
         overwrite_bins: bool = False,
-    ) -> tuple[Path, Path]:
+    ) -> tuple[Path | None, Path]:
         """
         Run the full beam stacking, image alignment, and spatial binning workflow.
 
@@ -579,15 +677,28 @@ class BeamAligner:
 
         Returns
         -------
-        new_beam_path : Path
-            The location of the ``*beams.fits`` used for alignment. If
-            ``use_stacks==True``, this will be a stacked version of the
-            input file.
+        new_beam_path : Path | None
+            The location of the ``*beams.fits`` used for alignment, or
+            ``None`` when aligning directly against a non-beam backend or
+            explicit WCS.
         binned_data_path : Path
             The location of the binned data in FITS format. This contains
             both the segmentation map and the binned photometric
             catalogue.
         """
+        if self.data_model is not None or (
+            self.ref_wcs is not None and self.ref_shape is not None
+        ):
+            aligned_info_dict = self.align_images(
+                bounding_cutout_kwargs=bounding_cutout_kwargs,
+                overwrite=overwrite_images,
+            )
+            binned_data_path = self.bin_photometry(
+                aligned_info_dict=aligned_info_dict,
+                overwrite=overwrite_bins,
+            )
+            beam_ref = getattr(self.data_model, "beam_path", self.beam_path)
+            return Path(beam_ref) if beam_ref is not None else None, binned_data_path
 
         new_beam_loc, multib = self.prepare_beams(
             beams_path=beams_path,

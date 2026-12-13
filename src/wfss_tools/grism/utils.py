@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from grizli.model import BeamCutout
     from grizli.multifit import MultiBeam
 
+    from wfss_tools.grism.backends.base import SpectralDataModel
+
 __all__ = [
     "gen_stacked_beams",
     "align_direct_images",
@@ -37,6 +39,7 @@ _LAZY_GRIZLI_EXPORTS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> Any:
+    """Lazily import `grizli`-dependent helper functions on demand."""
     if name in _LAZY_GRIZLI_EXPORTS:
         module = importlib.import_module(_LAZY_GRIZLI_EXPORTS[name])
         value = getattr(module, name)
@@ -46,6 +49,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List public module attributes including lazy `grizli` exports."""
     return sorted(set(globals()) | set(__all__) | set(_LAZY_GRIZLI_EXPORTS))
 
 
@@ -466,28 +470,36 @@ def get_bounding_cutout_slice(
 
 
 def align_direct_images(
-    ref_beam: BeamCutout,
-    info_dict: dict,
-    out_dir: PathLike = None,
+    ref_beam: (
+        BeamCutout | SpectralDataModel | tuple[WCS, tuple[int, int]] | None
+    ) = None,
+    info_dict: dict | None = None,
+    out_dir: PathLike | None = None,
     bounding_cutout_kwargs: dict | None = None,
     overwrite: bool = False,
     reproject_method: str = "exact",
     subpixel_sampling: int = 5,
+    ref_wcs: WCS | None = None,
+    ref_shape: tuple[int, int] | None = None,
 ) -> dict:
     """
-    Align a set of images to the orientation of a dispersed beam.
+    Align a set of images to a reference astrometric frame.
 
-    Given a nested dictionary, containing both ``"sci"`` and ``"var"``
-    keys pointing to the location of the images, this blots the images
-    to the same coordinate system used in the direct image of a
-    `grizli.model.BeamCutout`.
+    Given a nested dictionary containing both ``"sci"`` and ``"var"``
+    keys pointing to image locations, this reprojects the images to a
+    target WCS and shape specified via a `SpectralDataModel`, a
+    `grizli.model.BeamCutout`, a ``(WCS, shape)`` tuple, or explicit
+    ``ref_wcs`` and ``ref_shape`` arguments.
 
     Parameters
     ----------
-    ref_beam : BeamCutout
-        The dispersed beam to be used as a reference. All images will be
-        aligned to the direct image in this beam.
-    info_dict : dict
+    ref_beam : BeamCutout, SpectralDataModel, or tuple, optional
+        Reference object providing target WCS and shape, either a
+        `~wfss_tools.grism.backends.base.SpectralDataModel`, a
+        `grizli.model.BeamCutout`, or a ``(wcs, shape)`` tuple. Optional
+        when both ``ref_wcs`` and ``ref_shape`` are supplied, by default
+        ``None``.
+    info_dict : dict, optional
         A nested dictionary, where each value is a dictionary containing
         ``"sci"`` and ``"var"`` keys. The values for these should point
         to the location of the original FITS images to be blotted.
@@ -501,27 +513,67 @@ def align_direct_images(
         Overwrite existing images if they exist already. By default
         ``False``.
     reproject_method : str, optional
-        The function to use for reprojecting the images to the same WCS as
-        the beam. Must be one of ``"exact"`` (`reproject.reproject_exact`)
-        or ``"subpixel"`` (`wfss_tools.grism.utils.reproject_subpixel`).
+        The function to use for reprojecting the images to the target WCS.
+        Must be one of ``"exact"`` (`reproject.reproject_exact`) or
+        ``"subpixel"`` (`wfss_tools.grism.utils.reproject_subpixel`).
         By default, ``"exact"``.
     subpixel_sampling : int, optional
         The subpixel sampling factor to use for reprojection. Only used if
         ``reproject_method="subpixel"``. By default ``5``.
+    ref_wcs : WCS, optional
+        Explicit target `~astropy.wcs.WCS`. Must be accompanied by
+        ``ref_shape``, by default ``None``.
+    ref_shape : tuple of int, optional
+        Explicit target ``(ny, nx)`` image shape matching ``ref_wcs``, by
+        default ``None``.
 
     Returns
     -------
     dict
         An updated version of ``info_dict``, now with the locations of the
         realigned images.
+
+    Raises
+    ------
+    ValueError
+        If ``info_dict`` is ``None``, if only one of ``ref_wcs`` and
+        ``ref_shape`` is provided, or if ``reproject_method`` is invalid.
+    TypeError
+        If ``ref_beam`` is not a supported reference object and explicit
+        ``ref_wcs`` and ``ref_shape`` are not supplied.
     """
+    if info_dict is None:
+        raise ValueError("`info_dict` must be supplied to `align_direct_images()`.")
+
+    if ref_wcs is not None or ref_shape is not None:
+        if ref_wcs is None or ref_shape is None:
+            raise ValueError(
+                "Both `ref_wcs` and `ref_shape` must be supplied together."
+            )
+        beam_wcs = ref_wcs
+        beam_shape = tuple(int(s) for s in ref_shape)
+    elif isinstance(ref_beam, tuple) and len(ref_beam) == 2:
+        beam_wcs = ref_beam[0]
+        beam_shape = tuple(int(s) for s in ref_beam[1])
+    elif ref_beam is not None and (
+        hasattr(ref_beam, "reference_wcs") and hasattr(ref_beam, "reference_shape")
+    ):
+        beam_wcs = ref_beam.reference_wcs
+        beam_shape = tuple(int(s) for s in ref_beam.reference_shape)
+    elif ref_beam is not None and hasattr(ref_beam, "direct"):
+        beam_wcs = ref_beam.direct.wcs
+        beam_shape = tuple(int(s) for s in ref_beam.direct.sh)
+    else:
+        raise TypeError(
+            "Expected `ref_beam` to be a `SpectralDataModel`, `BeamCutout`, or "
+            "`(wcs, shape)` tuple, or explicit `ref_wcs` and `ref_shape`."
+        )
+
     if out_dir is not None:
         out_dir = Path(out_dir)
         out_dir.mkdir(exist_ok=True, parents=True)
     else:
         out_dir = Path.cwd()
-
-    beam_wcs = ref_beam.direct.wcs
 
     if bounding_cutout_kwargs is None:
         bounding_cutout_kwargs = {}
@@ -564,7 +616,7 @@ def align_direct_images(
 
                     sly, slx = get_bounding_cutout_slice(
                         out_wcs=beam_wcs,
-                        out_shape=ref_beam.direct.sh,
+                        out_shape=beam_shape,
                         in_wcs=orig_wcs,
                         in_shape=orig_data.shape,
                         **bounding_cutout_kwargs,
@@ -575,7 +627,7 @@ def align_direct_images(
                     blotted = reproject_fn(
                         (orig_data[sly, slx], sub_wcs),
                         beam_wcs,
-                        shape_out=ref_beam.direct.sh,
+                        shape_out=beam_shape,
                         **reproject_kwargs,
                     )
 
