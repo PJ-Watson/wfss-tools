@@ -229,7 +229,7 @@ if __name__ == "__main__":
         # config_path="/media/sharedData/python/py3.13_PIE/code/testing_dir/config_v9-TEST_v3.toml",
         # obj_id=2074,
         # obj_z=1.36801,
-        config_path="/media/sharedData/python/py3.13_PIE/code/testing_dir/config_v9-TEST_v3_reference.toml",
+        config_path="/media/sharedData/python/py3.13_PIE/code/testing_dir/test_v3_reference.toml",
         # obj_id=1853,
         # obj_z=1.3378,
         obj_id=2938,

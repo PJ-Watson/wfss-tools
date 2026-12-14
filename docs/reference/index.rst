@@ -13,6 +13,7 @@ them, see the
    :maxdepth: 2
 
    workflow_api
+   config_api
    imaging_api
    sed_api
    fitting_api

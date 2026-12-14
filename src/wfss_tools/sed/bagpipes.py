@@ -73,11 +73,11 @@ class BagpipesConfig(ConfigSection):
     """
 
     sfh_type: str = "continuity"
-    min_age_bin: int | float = 20
-    num_age_bins: int = 5
+    min_age_bin: int | float = 10
+    num_age_bins: int = 7
     fit_params_kwargs: dict[str, Any] = field(default_factory=dict)
     fit_instructions: dict[str, Any] | None = None
-    n_atlas_samples: int = 1_000_000
+    n_atlas_samples: int = 50_000
     n_posterior: int = 500
     remake_atlas: bool = False
     atlas_dir: str = ""
