@@ -74,6 +74,9 @@ docs/_build/
 docs/api/
 docs/reference/api/
 
+# Notebook example scratch outputs
+examples/notebooks/_work_03070/
+
 # PyBuilder
 .pybuilder/
 target/
