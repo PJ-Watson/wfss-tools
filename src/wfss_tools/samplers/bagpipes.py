@@ -2,11 +2,13 @@
 
 import ast
 import multiprocessing
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from itertools import repeat
 from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import h5py
 import numpy as np
@@ -23,10 +25,88 @@ except ImportError:
 
 from numpy.typing import ArrayLike, NDArray
 
+from wfss_tools.config import ConfigSection, validate_number
 from wfss_tools.samplers.base import TemplateSampler
 from wfss_tools.utils import dumps_numpy_json, float_dtype, loads_numpy_json
 
-__all__ = ["BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
+__all__ = ["BagpipesSamplerConfig", "BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
+
+
+def _is_seq(value: Any) -> bool:
+    """Return ``True`` for non-string, non-mapping iterables."""
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        return False
+    return isinstance(value, Sequence) or hasattr(value, "__iter__")
+
+
+def _validate_r_curve(value: Any) -> list[list[float]] | bool | None:
+    """Validate ``sampler.bagpipes.r_curve``."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        if value:
+            raise ValueError(
+                "`sampler.bagpipes.r_curve` cannot be True; pass False to strip an "
+                "existing R_curve, None to preserve it, or a 2D (wavelength, R) sequence."
+            )
+        return False
+    if not _is_seq(value):
+        raise ValueError(
+            "`sampler.bagpipes.r_curve` must be None, False, or a 2D sequence of "
+            "(wavelength, R) pairs."
+        )
+    rows_raw = list(value)
+    if not rows_raw:
+        raise ValueError("`sampler.bagpipes.r_curve` must not be empty.")
+    rows: list[list[float]] = []
+    for row in rows_raw:
+        if not _is_seq(row):
+            raise ValueError(
+                "`sampler.bagpipes.r_curve` must be a 2D sequence with shape (n_pts, 2)."
+            )
+        pair = list(row)
+        if len(pair) != 2:
+            raise ValueError(
+                f"`sampler.bagpipes.r_curve` rows must each have length 2, got {len(pair)}."
+            )
+        rows.append(
+            [
+                float(
+                    validate_number(
+                        pair[0],
+                        "sampler.bagpipes.r_curve[:, 0]",
+                        strictly_positive=True,
+                    )
+                ),
+                float(
+                    validate_number(
+                        pair[1],
+                        "sampler.bagpipes.r_curve[:, 1]",
+                        strictly_positive=True,
+                    )
+                ),
+            ]
+        )
+    return rows
+
+
+@dataclass
+class BagpipesSamplerConfig(ConfigSection):
+    """
+    Plugin-specific configuration schema for ``[sampler.bagpipes]``.
+
+    Attributes
+    ----------
+    r_curve : list[list[float]] | bool | None
+        Optional spectral resolution override passed to
+        `BagpipesTemplateSampler` (``False`` removes an existing curve;
+        ``None`` preserves it).
+    """
+
+    r_curve: list[list[float]] | bool | None = None
+
+    def __post_init__(self) -> None:
+        self.r_curve = _validate_r_curve(self.r_curve)
 
 
 def init_bagpipes_spec_gen(
@@ -111,6 +191,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
     sampler_type: str = "bagpipes"
     line_name_key: str = "cloudy"
+    config_cls: type[ConfigSection] = BagpipesSamplerConfig
 
     def __init__(
         self,

@@ -14,6 +14,7 @@ import h5py
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from wfss_tools.config import ConfigSection
 from wfss_tools.utils import float_dtype
 
 __all__ = ["TemplateSampler"]
@@ -35,6 +36,7 @@ class TemplateSampler:
 
     sampler_type: str = "base"
     line_name_key: str = "name"
+    config_cls: type[ConfigSection] = ConfigSection
     _registry: dict[str, type["TemplateSampler"]] = {}
     _builtin_samplers: dict[str, tuple[str, str | None]] = {
         "bagpipes": ("wfss_tools.samplers.bagpipes", "bagpipes"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing
+from dataclasses import dataclass
 from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
 from typing import Any, Self
@@ -11,10 +12,29 @@ import h5py
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from wfss_tools.config import ConfigSection, validate_bool
 from wfss_tools.samplers.base import TemplateSampler
 from wfss_tools.utils import float_dtype
 
-__all__ = ["GrizliTemplateSampler"]
+__all__ = ["GrizliSamplerConfig", "GrizliTemplateSampler"]
+
+
+@dataclass
+class GrizliSamplerConfig(ConfigSection):
+    """
+    Plugin-specific configuration schema for ``[sampler.grizli]``.
+
+    Attributes
+    ----------
+    apply_igm : bool
+        Whether to apply IGM attenuation when rescaling empirical
+        templates.
+    """
+
+    apply_igm: bool = True
+
+    def __post_init__(self) -> None:
+        self.apply_igm = validate_bool(self.apply_igm, "sampler.grizli.apply_igm")
 
 
 class GrizliTemplateSampler(TemplateSampler):
@@ -53,6 +73,7 @@ class GrizliTemplateSampler(TemplateSampler):
 
     sampler_type: str = "grizli"
     line_name_key: str = "grizli"
+    config_cls: type[ConfigSection] = GrizliSamplerConfig
 
     def __init__(
         self,
