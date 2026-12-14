@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from wfss_tools.config import ConfigSection
+from wfss_tools.config import ConfigSection, resolve_n_cores
 from wfss_tools.utils import float_dtype
 
 __all__ = ["TemplateSampler"]
@@ -81,6 +81,8 @@ class TemplateSampler:
             self._process_pool.close()
             self._process_pool.terminate()
             del self._process_pool
+        if hasattr(self, "_process_pool_size"):
+            del self._process_pool_size
 
     def __exit__(
         self,
@@ -121,12 +123,19 @@ class TemplateSampler:
         Parameters
         ----------
         cpu_count : int
-            The number of processes to create.
+            The number of processes to create. Negative values resolve via
+            `~wfss_tools.config.resolve_n_cores`.
         """
+        eff_cpu_count = resolve_n_cores(cpu_count)
+        if hasattr(self, "_process_pool"):
+            self._process_pool.close()
+            self._process_pool.terminate()
+            del self._process_pool
 
         self._process_pool = multiprocessing.Pool(
-            processes=cpu_count,
+            processes=eff_cpu_count,
         )
+        self._process_pool_size = eff_cpu_count
 
     @property
     def process_pool(self) -> multiprocessing.pool.Pool:
@@ -209,7 +218,7 @@ class TemplateSampler:
         raise NotImplementedError("Subclasses should implement this method.")
 
     @classmethod
-    def load_from_hdf5(cls, group: h5py.Group) -> "TemplateSampler":
+    def load_from_hdf5(cls, group: h5py.Group, **kwargs: Any) -> "TemplateSampler":
         """
         Reconstruct the appropriate subclass from an HDF5 group.
 
@@ -217,6 +226,9 @@ class TemplateSampler:
         ----------
         group : h5py.Group
             The HDF5 group created by `to_hdf5`.
+        **kwargs : Any
+            Optional subclass-specific keyword arguments forwarded to
+            ``from_hdf5``.
 
         Returns
         -------
@@ -255,7 +267,7 @@ class TemplateSampler:
                 f"Unknown `sampler_type` '{sampler_type}'. Registered types: "
                 f"{list(cls._registry.keys())}"
             )
-        return cls._registry[sampler_type].from_hdf5(group)
+        return cls._registry[sampler_type].from_hdf5(group, **kwargs)
 
     def to_hdf5(self, group: h5py.Group) -> None:
         """

@@ -12,7 +12,7 @@ import h5py
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from wfss_tools.config import ConfigSection, validate_bool
+from wfss_tools.config import ConfigSection, resolve_n_cores, validate_bool
 from wfss_tools.samplers.base import TemplateSampler
 from wfss_tools.utils import float_dtype
 
@@ -49,8 +49,9 @@ class GrizliTemplateSampler(TemplateSampler):
     seed : int, optional
         The base seed for all sampling, by default ``2744``.
     cpu_count : int, optional
-        The number of CPUs to use for multiprocessing. Defaults to the
-        number returned by `~multiprocessing.cpu_count()`.
+        The number of CPUs to use for multiprocessing. Negative values
+        resolve via `~wfss_tools.config.resolve_n_cores` to the process
+        CPU affinity count. By default ``-1``.
     cache_all_spectra : bool, optional
         Retained for interface compatibility with `TemplateSampler`
         subclasses, by default ``True``.
@@ -79,7 +80,7 @@ class GrizliTemplateSampler(TemplateSampler):
         self,
         posterior_dir: Path,
         seed: int = 2744,
-        cpu_count: int = multiprocessing.cpu_count(),
+        cpu_count: int = -1,
         cache_all_spectra: bool = True,
         veldisp: float = 50,
         spec_wavs: NDArray[np.floating] | None = None,
@@ -92,7 +93,7 @@ class GrizliTemplateSampler(TemplateSampler):
 
         super().__init__(seed)
 
-        self.cpu_count = cpu_count
+        self.cpu_count = resolve_n_cores(cpu_count)
 
         self.veldisp = veldisp
         if spec_wavs is None:
@@ -286,6 +287,7 @@ class GrizliTemplateSampler(TemplateSampler):
     def gen_emline_spectra(
         self,
         emline: str | ArrayLike | None,
+        cpu_count: int | None = None,
     ) -> None:
         """
         Generate emission line spectra from the loaded `grizli` templates.
@@ -304,6 +306,10 @@ class GrizliTemplateSampler(TemplateSampler):
             included; ``"OIII-5007"`` is mapped to ``"OIII"``. If
             ``None``, all emission line templates indicated by
             `self.temp_is_line` are included.
+        cpu_count : int or None, optional
+            Accepted for interface parity with `BagpipesTemplateSampler`;
+            unused because empirical template selection is vectorised
+            in a single process here. By default ``None``.
         """
 
         if emline is None:
@@ -402,7 +408,7 @@ class GrizliTemplateSampler(TemplateSampler):
         group.create_dataset("temp_is_line", data=self.temp_is_line)
 
     @classmethod
-    def from_hdf5(cls, group: h5py.Group) -> Self:
+    def from_hdf5(cls, group: h5py.Group, cpu_count: int = 1) -> Self:
         """
         Reconstruct `GrizliTemplateSampler` from a saved HDF5 group.
 
@@ -410,6 +416,9 @@ class GrizliTemplateSampler(TemplateSampler):
         ----------
         group : h5py.Group
             The HDF5 group written by `to_hdf5`.
+        cpu_count : int, optional
+            Default worker count stored on the restored sampler. By
+            default ``1``.
 
         Returns
         -------
@@ -424,7 +433,7 @@ class GrizliTemplateSampler(TemplateSampler):
             n_regions=len(group["posterior_ids"]),
             seed=int(group.attrs.get("seed", 2744)),
         )
-        obj.cpu_count = multiprocessing.cpu_count()
+        obj.cpu_count = resolve_n_cores(cpu_count)
         obj.veldisp = float(group.attrs["veldisp"])
         obj.posterior_ids = list(group["posterior_ids"].asstr()[:])
         obj.temp_names = group["temp_names"].asstr()[:]

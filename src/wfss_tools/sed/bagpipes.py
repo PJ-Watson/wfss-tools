@@ -31,6 +31,7 @@ from wfss_tools.config import (
 )
 from wfss_tools.samplers.bagpipes import BagpipesSamplerConfig, BagpipesTemplateSampler
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
+from wfss_tools.utils import limit_threadpools
 
 __all__ = ["BagpipesConfig", "Bagpipes2D"]
 
@@ -482,11 +483,14 @@ class Bagpipes2D(SEDFitter2D):
 
         if not self.atlas_path.is_file() or eff_remake:
 
-            with AtlasGenerator(
-                fit_instructions=self.fit_instructions,
-                filt_list=self.filter_list,
-                phot_units="ergscma",
-            ) as atlas_gen:
+            with (
+                limit_threadpools(eff_n_cores),
+                AtlasGenerator(
+                    fit_instructions=self.fit_instructions,
+                    filt_list=self.filter_list,
+                    phot_units="ergscma",
+                ) as atlas_gen,
+            ):
 
                 atlas_gen.gen_samples(
                     n_samples=eff_n_samples,
@@ -604,12 +608,15 @@ class Bagpipes2D(SEDFitter2D):
                     "`Bagpipes2D.gen_atlas()` before attempting to fit observations."
                 )
 
-                with AtlasFitter(
-                    fit_instructions=eff_instructions,
-                    atlas_path=self.atlas_path,
-                    out_path=self.pipes_dir.parent,
-                    overwrite=eff_overwrite,
-                ) as atlas_fitter:
+                with (
+                    limit_threadpools(eff_n_cores),
+                    AtlasFitter(
+                        fit_instructions=eff_instructions,
+                        atlas_path=self.atlas_path,
+                        out_path=self.pipes_dir.parent,
+                        overwrite=eff_overwrite,
+                    ) as atlas_fitter,
+                ):
 
                     atlas_fitter.fit_catalogue(
                         IDs=cat_IDs,
