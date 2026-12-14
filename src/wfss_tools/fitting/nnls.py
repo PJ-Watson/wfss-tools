@@ -9,7 +9,8 @@ from numba import jit, njit
 from numpy.typing import ArrayLike, NDArray
 from scipy import sparse as sp
 
-from wfss_tools.utils import float_dtype
+from wfss_tools.config import resolve_n_cores
+from wfss_tools.utils import float_dtype, limit_threadpools
 
 __all__ = [
     "CDNNLS",
@@ -207,6 +208,7 @@ def _solve_nnls(
     iters : int
         Number of solver iterations performed (``0`` for ``"scipy"``).
     """
+    eff_threads = resolve_n_cores(nnls_threads)
     is_sparse = sp.issparse(X)
     n_cols = X.shape[1]
 
@@ -217,35 +219,39 @@ def _solve_nnls(
         except ImportError:
             method = "scipy"
         else:
-            if is_sparse:
-                X_ad = adelie.matrix.sparse(X, n_threads=nnls_threads)
-            else:
-                X_ad = adelie.matrix.dense(X, n_threads=nnls_threads)
+            with limit_threadpools(eff_threads):
+                if is_sparse:
+                    X_ad = adelie.matrix.sparse(X, n_threads=eff_threads)
+                else:
+                    X_ad = adelie.matrix.dense(X, n_threads=eff_threads)
 
-            state = adelie.solver.bvls(
-                X_ad,
-                y,
-                lower=np.zeros(n_cols, dtype=y.dtype),
-                upper=np.full(n_cols, np.inf, dtype=y.dtype),
-                max_iters=max_iters,
-                tol=tol,
-                n_threads=nnls_threads,
-            )
-            state.solve()
-            coeffs = np.array(state.beta, dtype=np.float64, copy=True)
-            iters = int(state.iters)
-            del state, X_ad
-
-            if gram_polish and is_sparse:
-                coeffs = _polish_active_set_gram(
-                    X, y, coeffs, kkt_tol=min(float(tol), 1e-5)
+                state = adelie.solver.bvls(
+                    X_ad,
+                    y,
+                    lower=np.zeros(n_cols, dtype=y.dtype),
+                    upper=np.full(n_cols, np.inf, dtype=y.dtype),
+                    max_iters=max_iters,
+                    tol=tol,
+                    n_threads=eff_threads,
                 )
-            return coeffs, iters
+                state.solve()
+                coeffs = np.array(state.beta, dtype=np.float64, copy=True)
+                iters = int(state.iters)
+                del state, X_ad
+
+                if gram_polish and is_sparse:
+                    coeffs = _polish_active_set_gram(
+                        X, y, coeffs, kkt_tol=min(float(tol), 1e-5)
+                    )
+                return coeffs, iters
 
     if method == "scipy":
-        X_dense = np.asfortranarray(X.toarray(), dtype=float_dtype) if is_sparse else X
-        coeffs, _ = scipy.optimize.nnls(X_dense, y, maxiter=max_iters)
-        return np.asarray(coeffs, dtype=np.float64), 0
+        with limit_threadpools(eff_threads):
+            X_dense = (
+                np.asfortranarray(X.toarray(), dtype=float_dtype) if is_sparse else X
+            )
+            coeffs, _ = scipy.optimize.nnls(X_dense, y, maxiter=max_iters)
+            return np.asarray(coeffs, dtype=np.float64), 0
 
     raise ValueError(
         f"Unsupported `nnls_method` '{method}'. Supported methods: 'scipy', 'adelie'."

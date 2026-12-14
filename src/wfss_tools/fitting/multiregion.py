@@ -32,6 +32,7 @@ from wfss_tools.utils import (
     LINE_UP,
     dumps_numpy_json,
     float_dtype,
+    limit_threadpools,
     loads_numpy_json,
     log_with_offset,
 )
@@ -1035,300 +1036,313 @@ class MultiRegionFit:
             np.max((output_table["iteration"] + 1)[finite_mask], initial=0)
         )
 
-        if n_prev_iters < total_iters:
-            output_table.write(
-                self.output_table_path, overwrite=True, format="ascii.ecsv"
-            )
-            iterations = np.arange(n_prev_iters, total_iters)
+        with (
+            limit_threadpools(eff_cpu_count, user_api="blas"),
+            limit_threadpools(eff_nnls_threads, user_api="openmp"),
+        ):
+            if n_prev_iters < total_iters:
+                output_table.write(
+                    self.output_table_path, overwrite=True, format="ascii.ecsv"
+                )
+                iterations = np.arange(n_prev_iters, total_iters)
 
-            # Pass `verbose` parameter as 0, 1, 2:
-            # 0 : No info printed anywhere
-            # 1 : tqdm progress bars
-            # 2 : all info printed
-            # Look into using logging module as well
+                # Pass `verbose` parameter as 0, 1, 2:
+                # 0 : No info printed anywhere
+                # 1 : tqdm progress bars
+                # 2 : all info printed
+                # Look into using logging module as well
 
-            for iteration in iterations:
-                if np.any(np.isfinite(output_table["chi2"])):
-                    curr_min_idx = int(np.nanargmin(output_table["chi2"]))
-                    curr_line = (
-                        f"Minimum chi2: {output_table['chi2'][curr_min_idx]:.3f}"
-                        f"\t\t(Iteration {curr_min_idx})"
-                    )
-                else:
-                    curr_line = "Minimum chi2: ---"
-                log_with_offset("", curr_line=curr_line)
-
-                # On the final iteration, reuse the samples from the current
-                # best-fit solution
-                is_final_stage = two_stage and (iteration == iterations[-1])
-                if is_final_stage:
-                    best_so_far = int(np.nanargmin(output_table["chi2"]))
-                    model_seeds = np.asarray(
-                        output_table["model_seeds"][best_so_far], dtype=int
-                    )
-                    id_shifts = (
-                        np.asarray(output_table["id_shifts"][best_so_far], dtype=int)[
-                            : self.n_shifted
-                        ]
-                        if self.n_shifted > 0
-                        else np.empty(0, dtype=int)
-                    )
-                else:
-                    model_seeds, id_shifts = (
-                        self.template_sampler.gen_model_seeds_from_iter(
-                            int(iteration), self.n_samples, self.n_shifted
+                for iteration in iterations:
+                    if np.any(np.isfinite(output_table["chi2"])):
+                        curr_min_idx = int(np.nanargmin(output_table["chi2"]))
+                        curr_line = (
+                            f"Minimum chi2: {output_table['chi2'][curr_min_idx]:.3f}"
+                            f"\t\t(Iteration {curr_min_idx})"
                         )
+                    else:
+                        curr_line = "Minimum chi2: ---"
+                    log_with_offset("", curr_line=curr_line)
+
+                    # On the final iteration, reuse the samples from the current
+                    # best-fit solution
+                    is_final_stage = two_stage and (iteration == iterations[-1])
+                    if is_final_stage:
+                        best_so_far = int(np.nanargmin(output_table["chi2"]))
+                        model_seeds = np.asarray(
+                            output_table["model_seeds"][best_so_far], dtype=int
+                        )
+                        id_shifts = (
+                            np.asarray(
+                                output_table["id_shifts"][best_so_far], dtype=int
+                            )[: self.n_shifted]
+                            if self.n_shifted > 0
+                            else np.empty(0, dtype=int)
+                        )
+                    else:
+                        model_seeds, id_shifts = (
+                            self.template_sampler.gen_model_seeds_from_iter(
+                                int(iteration), self.n_samples, self.n_shifted
+                            )
+                        )
+
+                    log_with_offset(
+                        f"Iteration {iteration}, {model_seeds=}, {id_shifts=}",
+                        curr_line=curr_line,
+                    )
+                    t0 = time()
+
+                    log_with_offset("Generating models...", curr_line=curr_line)
+                    model_spectra = self._get_spectra_for_seeds(model_seeds, id_shifts)
+                    t0p5 = time()
+                    log_with_offset(
+                        LINE_UP + f"Generating models...    DONE in {t0p5 - t0:.3f}s",
+                        curr_line=curr_line,
                     )
 
-                log_with_offset(
-                    f"Iteration {iteration}, {model_seeds=}, {id_shifts=}",
-                    curr_line=curr_line,
-                )
-                t0 = time()
-
-                log_with_offset("Generating models...", curr_line=curr_line)
-                model_spectra = self._get_spectra_for_seeds(model_seeds, id_shifts)
-                t0p5 = time()
-                log_with_offset(
-                    LINE_UP + f"Generating models...    DONE in {t0p5 - t0:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                log_with_offset("Forward modelling...", curr_line=curr_line)
-                keep_mask = deduplicate_region_spectra(
-                    model_spectra,
-                    template_ids=getattr(self.template_sampler, "last_model_ids", None),
-                )
-
-                if self._supports_sparse_csc:
-                    X_design, col_norms, ok_temp = self.data_model.build_weighted_csc(
+                    log_with_offset("Forward modelling...", curr_line=curr_line)
+                    keep_mask = deduplicate_region_spectra(
                         model_spectra,
-                        keep_mask=keep_mask,
-                        cpu_count=eff_cpu_count,
-                        weight_by_sivar=True,
-                        normalise_cols=True,
-                        include_nuisance=True,
+                        template_ids=getattr(
+                            self.template_sampler, "last_model_ids", None
+                        ),
                     )
-                else:
-                    stacked_A = self._stacked_A
-                    self.data_model.forward_model(
-                        model_spectra,
-                        out=stacked_A[self.temp_offset :],
-                        cpu_count=eff_cpu_count,
+
+                    if self._supports_sparse_csc:
+                        X_design, col_norms, ok_temp = (
+                            self.data_model.build_weighted_csc(
+                                model_spectra,
+                                keep_mask=keep_mask,
+                                cpu_count=eff_cpu_count,
+                                weight_by_sivar=True,
+                                normalise_cols=True,
+                                include_nuisance=True,
+                            )
+                        )
+                    else:
+                        stacked_A = self._stacked_A
+                        self.data_model.forward_model(
+                            model_spectra,
+                            out=stacked_A[self.temp_offset :],
+                            cpu_count=eff_cpu_count,
+                        )
+                        if memmap:
+                            stacked_A.flush()
+
+                        ok_temp = np.ones(total_cols, dtype=bool)
+                        ok_temp[self.temp_offset :] = keep_mask.ravel()
+
+                        stacked_A_ok = stacked_A[ok_temp]
+                        stacked_A_ok *= sivar[np.newaxis, :]
+                        col_norms = np.linalg.norm(
+                            stacked_A_ok.astype(np.float64, copy=False), axis=1
+                        )
+                        valid_norm = col_norms > 0.0
+                        if not np.all(valid_norm):
+                            ok_indices = np.flatnonzero(ok_temp)
+                            ok_temp[ok_indices[~valid_norm]] = False
+                            stacked_A_ok = stacked_A_ok[valid_norm]
+                            col_norms = col_norms[valid_norm]
+
+                        stacked_A_ok /= col_norms[:, np.newaxis].astype(float_dtype)
+                        X_design = stacked_A_ok.T  # Zero-copy F-contiguous
+
+                    t1 = time()
+                    log_with_offset(
+                        LINE_UP + f"Forward modelling...    DONE in {t1 - t0p5:.3f}s",
+                        curr_line=curr_line,
                     )
-                    if memmap:
-                        stacked_A.flush()
 
-                    ok_temp = np.ones(total_cols, dtype=bool)
-                    ok_temp[self.temp_offset :] = keep_mask.ravel()
+                    # Change the max iters and tolerance for the final iteration
+                    if is_final_stage:
+                        log_with_offset("Final iteration", curr_line=curr_line)
+                        _nnls_i = int(nnls_iters_arr[-1])
+                        _nnls_t = float(nnls_tol_arr[-1])
+                    else:
+                        _nnls_i = int(nnls_iters_arr[0])
+                        _nnls_t = float(nnls_tol_arr[0])
 
-                    stacked_A_ok = stacked_A[ok_temp]
-                    stacked_A_ok *= sivar[np.newaxis, :]
-                    col_norms = np.linalg.norm(
-                        stacked_A_ok.astype(np.float64, copy=False), axis=1
+                    log_with_offset("NNLS fitting...         ", curr_line=curr_line)
+                    coeffs_scaled, solve_iters = _solve_nnls(
+                        X_design,
+                        y_scaled,
+                        method=nnls_method,
+                        max_iters=_nnls_i,
+                        tol=_nnls_t,
+                        nnls_threads=eff_nnls_threads,
+                        gram_polish=gram_polish and (is_final_stage or not two_stage),
                     )
-                    valid_norm = col_norms > 0.0
-                    if not np.all(valid_norm):
-                        ok_indices = np.flatnonzero(ok_temp)
-                        ok_temp[ok_indices[~valid_norm]] = False
-                        stacked_A_ok = stacked_A_ok[valid_norm]
-                        col_norms = col_norms[valid_norm]
-
-                    stacked_A_ok /= col_norms[:, np.newaxis].astype(float_dtype)
-                    X_design = stacked_A_ok.T  # Zero-copy F-contiguous
-
-                t1 = time()
-                log_with_offset(
-                    LINE_UP + f"Forward modelling...    DONE in {t1 - t0p5:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                # Change the max iters and tolerance for the final iteration
-                if is_final_stage:
-                    log_with_offset("Final iteration", curr_line=curr_line)
-                    _nnls_i = int(nnls_iters_arr[-1])
-                    _nnls_t = float(nnls_tol_arr[-1])
-                else:
-                    _nnls_i = int(nnls_iters_arr[0])
-                    _nnls_t = float(nnls_tol_arr[0])
-
-                log_with_offset("NNLS fitting...         ", curr_line=curr_line)
-                coeffs_scaled, solve_iters = _solve_nnls(
-                    X_design,
-                    y_scaled,
-                    method=nnls_method,
-                    max_iters=_nnls_i,
-                    tol=_nnls_t,
-                    nnls_threads=eff_nnls_threads,
-                    gram_polish=gram_polish and (is_final_stage or not two_stage),
-                )
-                t2 = time()
-                log_with_offset(
-                    LINE_UP + f"NNLS fitting...         DONE in {t2 - t1:.3f}s",
-                    curr_line=curr_line,
-                )
-
-                out_coeffs = np.zeros(total_cols, dtype=float_dtype)
-                if len(col_norms) > 0:
-                    scale_back = (
-                        (y_norm / col_norms) if y_norm > 0.0 else (1.0 / col_norms)
+                    t2 = time()
+                    log_with_offset(
+                        LINE_UP + f"NNLS fitting...         DONE in {t2 - t1:.3f}s",
+                        curr_line=curr_line,
                     )
-                    out_coeffs[ok_temp] = (coeffs_scaled * scale_back).astype(
-                        float_dtype
-                    )
-                if self.fit_bg and self.n_bg_rows > 0:
-                    out_coeffs[: self.n_bg_rows] -= pedestal
 
-                if self._supports_sparse_csc:
-                    weighted_model = X_design @ (
-                        out_coeffs[ok_temp].astype(np.float64) * col_norms
-                    ).astype(float_dtype)
-                    chi2 = float(
-                        np.nansum(weight * (sci_weighted - weighted_model) ** 2)
-                    )
-                else:
-                    stacked_modelf = np.dot(out_coeffs, self._stacked_A)
-                    chi2 = float(np.nansum(weight * (sci - stacked_modelf) ** 2 * ivar))
+                    out_coeffs = np.zeros(total_cols, dtype=float_dtype)
+                    if len(col_norms) > 0:
+                        scale_back = (
+                            (y_norm / col_norms) if y_norm > 0.0 else (1.0 / col_norms)
+                        )
+                        out_coeffs[ok_temp] = (coeffs_scaled * scale_back).astype(
+                            float_dtype
+                        )
+                    if self.fit_bg and self.n_bg_rows > 0:
+                        out_coeffs[: self.n_bg_rows] -= pedestal
 
-                stored_shifts = (
-                    id_shifts if self.n_shifted > 0 else np.zeros(1, dtype=int)
-                )
-                output_table[iteration] = [
-                    int(iteration),
-                    chi2,
-                    _nnls_i,
-                    solve_iters,
-                    _nnls_t,
-                    model_seeds,
-                    stored_shifts,
-                    self.n_shifted_samples,
-                    t2 - t1,
-                    time() - t0,
-                    int(ok_temp.sum()),
-                    *out_coeffs[: self.temp_offset],
-                    *out_coeffs[self.temp_offset :].reshape(self.n_regions, -1),
+                    if self._supports_sparse_csc:
+                        weighted_model = X_design @ (
+                            out_coeffs[ok_temp].astype(np.float64) * col_norms
+                        ).astype(float_dtype)
+                        chi2 = float(
+                            np.nansum(weight * (sci_weighted - weighted_model) ** 2)
+                        )
+                    else:
+                        stacked_modelf = np.dot(out_coeffs, self._stacked_A)
+                        chi2 = float(
+                            np.nansum(weight * (sci - stacked_modelf) ** 2 * ivar)
+                        )
+
+                    stored_shifts = (
+                        id_shifts if self.n_shifted > 0 else np.zeros(1, dtype=int)
+                    )
+                    output_table[iteration] = [
+                        int(iteration),
+                        chi2,
+                        _nnls_i,
+                        solve_iters,
+                        _nnls_t,
+                        model_seeds,
+                        stored_shifts,
+                        self.n_shifted_samples,
+                        t2 - t1,
+                        time() - t0,
+                        int(ok_temp.sum()),
+                        *out_coeffs[: self.temp_offset],
+                        *out_coeffs[self.temp_offset :].reshape(self.n_regions, -1),
+                    ]
+
+                    if (
+                        checkpoint_interval <= 1
+                        or (iteration - iterations[0] + 1) % checkpoint_interval == 0
+                        or iteration == iterations[-1]
+                    ):
+                        output_table.write(
+                            self.output_table_path, overwrite=True, format="ascii.ecsv"
+                        )
+
+                    log_with_offset(
+                        f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
+                    )
+
+            # Safely extract best-fit solution
+            best_iter = int(np.nanargmin(output_table["chi2"]))
+            out_coeffs = np.asarray(
+                [
+                    val
+                    for col in output_table[best_iter][len(init_col_names) :]
+                    for val in np.atleast_1d(col)
+                ],
+                dtype=float_dtype,
+            ).ravel()
+
+            # Repopulate the background parameters for MultiBeam
+            self.data_model.apply_nuisance_coeffs(out_coeffs[: self.temp_offset])
+
+            self.best_model_seeds = np.asarray(
+                output_table["model_seeds"][best_iter], dtype=int
+            )
+            self.best_id_shifts = (
+                np.asarray(output_table["id_shifts"][best_iter], dtype=int)[
+                    : self.n_shifted
                 ]
+                if self.n_shifted > 0
+                else np.empty(0, dtype=int)
+            )
 
-                if (
-                    checkpoint_interval <= 1
-                    or (iteration - iterations[0] + 1) % checkpoint_interval == 0
-                    or iteration == iterations[-1]
-                ):
-                    output_table.write(
-                        self.output_table_path, overwrite=True, format="ascii.ecsv"
+            # Compute covariance only over the sparse active support (out_coeffs != 0)
+            print("Calculating covariance array...")
+            best_spectra = self._get_spectra_for_seeds(
+                self.best_model_seeds, self.best_id_shifts
+            )
+            nz_tmpl_best = (out_coeffs[self.temp_offset :] != 0.0).reshape(
+                self.n_regions, self._n_spec_per_region
+            )
+
+            if self._supports_sparse_csc:
+                X_cov, _, ok_cov = self.data_model.build_weighted_csc(
+                    best_spectra,
+                    keep_mask=nz_tmpl_best,
+                    cpu_count=eff_cpu_count,
+                    weight_by_sivar=True,
+                    normalise_cols=False,
+                    include_nuisance=True,
+                )
+                # Restrict nuisance columns to those with non-zero coefficients
+                nz_nuis = out_coeffs[: self.temp_offset] != 0.0
+                if not np.all(nz_nuis):
+                    keep_cov_cols = np.concatenate(
+                        [
+                            nz_nuis,
+                            np.ones(X_cov.shape[1] - self.temp_offset, dtype=bool),
+                        ]
                     )
+                    X_cov = X_cov[:, keep_cov_cols]
+                    ok_cov[: self.temp_offset] &= nz_nuis
 
-                log_with_offset(
-                    f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
+                gram_cov = (X_cov.T @ X_cov).toarray().astype(np.float64, copy=False)
+            else:
+                stacked_A = self._stacked_A
+                self.data_model.forward_model(
+                    best_spectra,
+                    out=stacked_A[self.temp_offset :],
+                    cpu_count=eff_cpu_count,
+                )
+                ok_cov = (np.sum(np.abs(stacked_A), axis=1) > 0.0) & (out_coeffs != 0.0)
+                stacked_Ax = np.ascontiguousarray(stacked_A[ok_cov].T)
+                np.multiply(stacked_Ax, sivar[:, np.newaxis], out=stacked_Ax)
+                gram_cov = stacked_Ax.T @ stacked_Ax
+
+            try:
+                covar = _safe_invert(gram_cov)
+                covard = np.sqrt(np.maximum(np.diag(covar), 0.0))
+            except Exception:
+                covard = np.zeros(int(ok_cov.sum()), dtype=float_dtype)
+
+            coeffs_errs = np.zeros_like(out_coeffs)
+            coeffs_errs[ok_cov] = covard.astype(float_dtype)
+
+            best_chi2 = float(output_table["chi2"][best_iter])
+            best_unique_temp = int(output_table["unique_temp"][best_iter])
+            eff_dof = max(self.data_model.dof - best_unique_temp, 1)
+
+            self.out_coeffs = out_coeffs
+            self.coeffs_errs = coeffs_errs
+            self.best_iter = best_iter
+            self.best_chi2 = best_chi2
+            self.best_unique_temp = best_unique_temp
+            self.chi2nu = float(best_chi2 / eff_dof)
+
+            # Populate post-fit model cache so save_fit / stacks / line maps reuse it
+            self._evaluate_best_fit_models(cpu_count=eff_cpu_count, memmap=memmap)
+
+            fit_hdf5_path = self.save_fit()
+
+            if save_stacks:
+                self.gen_stacked_spectra(
+                    out_dir=multireg_out_dir,
+                    cpu_count=eff_cpu_count,
+                    memmap=memmap,
                 )
 
-        # Safely extract best-fit solution
-        best_iter = int(np.nanargmin(output_table["chi2"]))
-        out_coeffs = np.asarray(
-            [
-                val
-                for col in output_table[best_iter][len(init_col_names) :]
-                for val in np.atleast_1d(col)
-            ],
-            dtype=float_dtype,
-        ).ravel()
-
-        # Repopulate the background parameters for MultiBeam
-        self.data_model.apply_nuisance_coeffs(out_coeffs[: self.temp_offset])
-
-        self.best_model_seeds = np.asarray(
-            output_table["model_seeds"][best_iter], dtype=int
-        )
-        self.best_id_shifts = (
-            np.asarray(output_table["id_shifts"][best_iter], dtype=int)[
-                : self.n_shifted
-            ]
-            if self.n_shifted > 0
-            else np.empty(0, dtype=int)
-        )
-
-        # Compute covariance only over the sparse active support (out_coeffs != 0)
-        print("Calculating covariance array...")
-        best_spectra = self._get_spectra_for_seeds(
-            self.best_model_seeds, self.best_id_shifts
-        )
-        nz_tmpl_best = (out_coeffs[self.temp_offset :] != 0.0).reshape(
-            self.n_regions, self._n_spec_per_region
-        )
-
-        if self._supports_sparse_csc:
-            X_cov, _, ok_cov = self.data_model.build_weighted_csc(
-                best_spectra,
-                keep_mask=nz_tmpl_best,
-                cpu_count=eff_cpu_count,
-                weight_by_sivar=True,
-                normalise_cols=False,
-                include_nuisance=True,
-            )
-            # Restrict nuisance columns to those with non-zero coefficients
-            nz_nuis = out_coeffs[: self.temp_offset] != 0.0
-            if not np.all(nz_nuis):
-                keep_cov_cols = np.concatenate(
-                    [nz_nuis, np.ones(X_cov.shape[1] - self.temp_offset, dtype=bool)]
+            if save_lines:
+                self.gen_line_maps(
+                    use_lines=use_lines,
+                    pline=pline,
+                    out_dir=multireg_out_dir,
+                    cpu_count=eff_cpu_count,
+                    memmap=memmap,
                 )
-                X_cov = X_cov[:, keep_cov_cols]
-                ok_cov[: self.temp_offset] &= nz_nuis
 
-            gram_cov = (X_cov.T @ X_cov).toarray().astype(np.float64, copy=False)
-        else:
-            stacked_A = self._stacked_A
-            self.data_model.forward_model(
-                best_spectra,
-                out=stacked_A[self.temp_offset :],
-                cpu_count=eff_cpu_count,
-            )
-            ok_cov = (np.sum(np.abs(stacked_A), axis=1) > 0.0) & (out_coeffs != 0.0)
-            stacked_Ax = np.ascontiguousarray(stacked_A[ok_cov].T)
-            np.multiply(stacked_Ax, sivar[:, np.newaxis], out=stacked_Ax)
-            gram_cov = stacked_Ax.T @ stacked_Ax
-
-        try:
-            covar = _safe_invert(gram_cov)
-            covard = np.sqrt(np.maximum(np.diag(covar), 0.0))
-        except Exception:
-            covard = np.zeros(int(ok_cov.sum()), dtype=float_dtype)
-
-        coeffs_errs = np.zeros_like(out_coeffs)
-        coeffs_errs[ok_cov] = covard.astype(float_dtype)
-
-        best_chi2 = float(output_table["chi2"][best_iter])
-        best_unique_temp = int(output_table["unique_temp"][best_iter])
-        eff_dof = max(self.data_model.dof - best_unique_temp, 1)
-
-        self.out_coeffs = out_coeffs
-        self.coeffs_errs = coeffs_errs
-        self.best_iter = best_iter
-        self.best_chi2 = best_chi2
-        self.best_unique_temp = best_unique_temp
-        self.chi2nu = float(best_chi2 / eff_dof)
-
-        # Populate post-fit model cache so save_fit / stacks / line maps reuse it
-        self._evaluate_best_fit_models(cpu_count=eff_cpu_count, memmap=memmap)
-
-        fit_hdf5_path = self.save_fit()
-
-        if save_stacks:
-            self.gen_stacked_spectra(
-                out_dir=multireg_out_dir,
-                cpu_count=eff_cpu_count,
-                memmap=memmap,
-            )
-
-        if save_lines:
-            self.gen_line_maps(
-                use_lines=use_lines,
-                pline=pline,
-                out_dir=multireg_out_dir,
-                cpu_count=eff_cpu_count,
-                memmap=memmap,
-            )
-
-        return fit_hdf5_path
+            return fit_hdf5_path
 
     # ---------------------------------------------------------------------
     # Self-contained HDF5 archiving and loading
@@ -1591,49 +1605,52 @@ class MultiRegionFit:
             The path to the written stacked FITS file.
         """
         eff_cpu_count = _resolve_cpu_count(cpu_count)
-        self._ensure_backend_prepared(run_qc=False, memmap=memmap)
+        with limit_threadpools(eff_cpu_count):
+            self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
-        target_dir = (
-            Path(out_dir)
-            if out_dir is not None
-            else getattr(
-                self,
-                "multireg_out_dir",
-                getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
+            target_dir = (
+                Path(out_dir)
+                if out_dir is not None
+                else getattr(
+                    self,
+                    "multireg_out_dir",
+                    getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
+                )
             )
-        )
-        target_dir.mkdir(exist_ok=True, parents=True)
-        out_path = target_dir / (
-            filename or f"regions_{self.obj_id:05d}_z_{self.obj_z}_stacked.fits"
-        )
+            target_dir.mkdir(exist_ok=True, parents=True)
+            out_path = target_dir / (
+                filename or f"regions_{self.obj_id:05d}_z_{self.obj_z}_stacked.fits"
+            )
 
-        masked_modelf, _ = self._evaluate_best_fit_models(
-            cpu_count=eff_cpu_count, memmap=memmap
-        )
+            masked_modelf, _ = self._evaluate_best_fit_models(
+                cpu_count=eff_cpu_count, memmap=memmap
+            )
 
-        print("Generating nebular lines...")
-        self.template_sampler.gen_emline_spectra(emline=None)
-        emline_spectra = np.asarray(
-            self.template_sampler.model_emline_spectra, dtype=float_dtype
-        ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
+            print("Generating nebular lines...")
+            self.template_sampler.gen_emline_spectra(
+                emline=None, cpu_count=eff_cpu_count
+            )
+            emline_spectra = np.asarray(
+                self.template_sampler.model_emline_spectra, dtype=float_dtype
+            ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
 
-        masked_nebularf = self._evaluate_model_from_spectra(
-            emline_spectra,
-            self.out_coeffs,
-            cpu_count=eff_cpu_count,
-            memmap=memmap,
-            include_nuisance=False,
-        )
-        masked_contf = masked_modelf - masked_nebularf
+            masked_nebularf = self._evaluate_model_from_spectra(
+                emline_spectra,
+                self.out_coeffs,
+                cpu_count=eff_cpu_count,
+                memmap=memmap,
+                include_nuisance=False,
+            )
+            masked_contf = masked_modelf - masked_nebularf
 
-        return self.data_model.save_model_products(
-            out_path=out_path,
-            full_model=masked_modelf,
-            cont_model=masked_contf,
-            neb_model=masked_nebularf,
-            fit_meta=self._fit_summary_meta(),
-            extra_header_items=self._sed_header_items(),
-        )
+            return self.data_model.save_model_products(
+                out_path=out_path,
+                full_model=masked_modelf,
+                cont_model=masked_contf,
+                neb_model=masked_nebularf,
+                fit_meta=self._fit_summary_meta(),
+                extra_header_items=self._sed_header_items(),
+            )
 
     def gen_line_maps(
         self,
@@ -1682,100 +1699,109 @@ class MultiRegionFit:
             no lines fell within the grism wavelength coverage.
         """
         eff_cpu_count = _resolve_cpu_count(cpu_count)
-        self._ensure_backend_prepared(run_qc=False, memmap=memmap)
+        with limit_threadpools(eff_cpu_count):
+            self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
-        raw_pline = pline if pline is not None else getattr(self, "pline", None)
-        eff_pline = dict(raw_pline) if raw_pline else None
-        target_dir = (
-            Path(out_dir)
-            if out_dir is not None
-            else getattr(
-                self,
-                "multireg_out_dir",
-                getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
-            )
-        )
-        target_dir.mkdir(exist_ok=True, parents=True)
-
-        _, masked_modelf = self._evaluate_best_fit_models(
-            cpu_count=eff_cpu_count, memmap=memmap
-        )
-        self._get_spectra_for_seeds(self.best_model_seeds, self.best_id_shifts)
-
-        tmpl_coeffs = self.out_coeffs[self.temp_offset :]
-        tmpl_errs = self.coeffs_errs[self.temp_offset :]
-        nz_tmpl = (tmpl_coeffs != 0.0).reshape(self.n_regions, self._n_spec_per_region)
-
-        line_key = getattr(self.template_sampler, "line_name_key", "cloudy")
-        evaluated_lines: list[LineModelData] = []
-        for l_v in tqdm(
-            use_lines,
-            desc="Generating emission line maps",
-            total=len(use_lines),
-        ):
-            if not self.data_model.covers_wavelength(l_v["wave"] * (1.0 + self.obj_z)):
-                continue
-
-            # Run through all the possible names (so far)
-            emline_arg = l_v.get(
-                line_key,
-                l_v.get("cloudy", l_v.get("name", l_v.get("grizli"))),
-            )
-            self.template_sampler.gen_emline_spectra(emline=emline_arg)
-            emline_spectra = np.asarray(
-                self.template_sampler.model_emline_spectra, dtype=float_dtype
-            ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
-
-            if self._supports_sparse_csc:
-                X_line, _, ok_line = self.data_model.build_weighted_csc(
-                    emline_spectra,
-                    keep_mask=nz_tmpl,
-                    cpu_count=eff_cpu_count,
-                    weight_by_sivar=False,
-                    normalise_cols=False,
-                    include_nuisance=False,
-                )
-                masked_nebularf = np.asarray(
-                    X_line @ tmpl_coeffs[ok_line], dtype=float_dtype
-                )
-                err_proj = np.asarray(X_line @ tmpl_errs[ok_line], dtype=float_dtype)
-            else:
-                stacked_A = self._stacked_A
-                self.data_model.forward_model(
-                    emline_spectra,
-                    out=stacked_A[self.temp_offset :],
-                    cpu_count=eff_cpu_count,
-                )
-                masked_nebularf = np.dot(tmpl_coeffs, stacked_A[self.temp_offset :])
-                err_proj = np.dot(tmpl_errs, stacked_A[self.temp_offset :])
-
-            var_sum = float(np.nansum(err_proj**2))
-            line_sn = (
-                float(np.nansum(masked_nebularf)) / np.sqrt(var_sum)
-                if var_sum > 0.0
-                else 0.0
-            )
-            masked_contf = masked_modelf - masked_nebularf
-
-            evaluated_lines.append(
-                LineModelData(
-                    name=str(l_v.get("name", l_v.get("grizli"))),
-                    rest_wave=float(l_v["wave"]),
-                    cont_model=masked_contf,
-                    neb_model=masked_nebularf,
-                    line_sn=line_sn,
+            raw_pline = pline if pline is not None else getattr(self, "pline", None)
+            eff_pline = dict(raw_pline) if raw_pline else None
+            target_dir = (
+                Path(out_dir)
+                if out_dir is not None
+                else getattr(
+                    self,
+                    "multireg_out_dir",
+                    getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
                 )
             )
+            target_dir.mkdir(exist_ok=True, parents=True)
 
-        return self.data_model.save_line_maps(
-            out_dir=target_dir,
-            lines=evaluated_lines,
-            fit_meta=self._fit_summary_meta(),
-            extra_header_items=self._sed_header_items(),
-            save_png=save_png,
-            pline=eff_pline,
-            **backend_kwargs,
-        )
+            _, masked_modelf = self._evaluate_best_fit_models(
+                cpu_count=eff_cpu_count, memmap=memmap
+            )
+            self._get_spectra_for_seeds(self.best_model_seeds, self.best_id_shifts)
+
+            tmpl_coeffs = self.out_coeffs[self.temp_offset :]
+            tmpl_errs = self.coeffs_errs[self.temp_offset :]
+            nz_tmpl = (tmpl_coeffs != 0.0).reshape(
+                self.n_regions, self._n_spec_per_region
+            )
+
+            line_key = getattr(self.template_sampler, "line_name_key", "cloudy")
+            evaluated_lines: list[LineModelData] = []
+            for l_v in tqdm(
+                use_lines,
+                desc="Generating emission line maps",
+                total=len(use_lines),
+            ):
+                if not self.data_model.covers_wavelength(
+                    l_v["wave"] * (1.0 + self.obj_z)
+                ):
+                    continue
+
+                # Run through all the possible names (so far)
+                emline_arg = l_v.get(
+                    line_key,
+                    l_v.get("cloudy", l_v.get("name", l_v.get("grizli"))),
+                )
+                self.template_sampler.gen_emline_spectra(
+                    emline=emline_arg, cpu_count=eff_cpu_count
+                )
+                emline_spectra = np.asarray(
+                    self.template_sampler.model_emline_spectra, dtype=float_dtype
+                ).reshape(self.n_regions, self._n_spec_per_region, len(self.spec_wavs))
+
+                if self._supports_sparse_csc:
+                    X_line, _, ok_line = self.data_model.build_weighted_csc(
+                        emline_spectra,
+                        keep_mask=nz_tmpl,
+                        cpu_count=eff_cpu_count,
+                        weight_by_sivar=False,
+                        normalise_cols=False,
+                        include_nuisance=False,
+                    )
+                    masked_nebularf = np.asarray(
+                        X_line @ tmpl_coeffs[ok_line], dtype=float_dtype
+                    )
+                    err_proj = np.asarray(
+                        X_line @ tmpl_errs[ok_line], dtype=float_dtype
+                    )
+                else:
+                    stacked_A = self._stacked_A
+                    self.data_model.forward_model(
+                        emline_spectra,
+                        out=stacked_A[self.temp_offset :],
+                        cpu_count=eff_cpu_count,
+                    )
+                    masked_nebularf = np.dot(tmpl_coeffs, stacked_A[self.temp_offset :])
+                    err_proj = np.dot(tmpl_errs, stacked_A[self.temp_offset :])
+
+                var_sum = float(np.nansum(err_proj**2))
+                line_sn = (
+                    float(np.nansum(masked_nebularf)) / np.sqrt(var_sum)
+                    if var_sum > 0.0
+                    else 0.0
+                )
+                masked_contf = masked_modelf - masked_nebularf
+
+                evaluated_lines.append(
+                    LineModelData(
+                        name=str(l_v.get("name", l_v.get("grizli"))),
+                        rest_wave=float(l_v["wave"]),
+                        cont_model=masked_contf,
+                        neb_model=masked_nebularf,
+                        line_sn=line_sn,
+                    )
+                )
+
+            return self.data_model.save_line_maps(
+                out_dir=target_dir,
+                lines=evaluated_lines,
+                fit_meta=self._fit_summary_meta(),
+                extra_header_items=self._sed_header_items(),
+                save_png=save_png,
+                pline=eff_pline,
+                **backend_kwargs,
+            )
 
     # ---------------------------------------------------------------------
     # Lifecycle management
