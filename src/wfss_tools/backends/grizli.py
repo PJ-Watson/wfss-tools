@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import io
 import multiprocessing
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Any, Self
@@ -27,6 +29,14 @@ from numpy.typing import NDArray
 from reproject import reproject_interp
 
 from wfss_tools.backends.base import LineModelData, SpectralDataModel
+from wfss_tools.config import (
+    ConfigSection,
+    WFSSConfig,
+    load_config,
+    validate_bool,
+    validate_mapping,
+    validate_number,
+)
 from wfss_tools.utils import (
     dumps_numpy_json,
     float_dtype,
@@ -36,6 +46,7 @@ from wfss_tools.utils import (
 
 __all__ = [
     "DEFAULT_PLINE",
+    "GrizliBackendConfig",
     "GrizliBeamBackend",
 ]
 
@@ -430,8 +441,87 @@ def _to_canonical_csc(
 
 
 # =========================================================================
-# GrizliBeamBackend
+# GrizliBackendConfig & GrizliBeamBackend
 # =========================================================================
+@dataclass
+class GrizliBackendConfig(ConfigSection):
+    """
+    Plugin-specific config schema for ``[backend.grizli_multibeam]``.
+
+    Attributes
+    ----------
+    use_stacks : bool
+        If ``True``, stack beams by filter/grism/PA in Stage 1.
+    bad_pa_threshold : float | None
+        Chi-squared threshold for bad-PA rejection (``None`` disables it;
+        TOML ``false`` normalises to ``None``. God I can't wait until TOML
+        finally introduces a null type).
+    multibeam_kwargs : dict[str, Any]
+        Any additional keyword arguments forwarded to
+        `grizli.multifit.MultiBeam`.
+    stack_beam_kwargs : dict[str, Any]
+        Additional keyword arguments forwarded to
+        `~wfss_tools.backends.grizli_utils.gen_stacked_beams`.
+    pline : dict[str, Any]
+        Drizzle parameters for 2D emission-line maps.
+    """
+
+    use_stacks: bool = True
+    bad_pa_threshold: float | bool | None = 1.6
+    multibeam_kwargs: dict[str, Any] = field(default_factory=dict)
+    stack_beam_kwargs: dict[str, Any] = field(default_factory=dict)
+    pline: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.use_stacks = validate_bool(
+            self.use_stacks, "backend.grizli_multibeam.use_stacks"
+        )
+        if self.bad_pa_threshold is False or self.bad_pa_threshold is None:
+            self.bad_pa_threshold = None
+        elif self.bad_pa_threshold is True:
+            raise ValueError(
+                "`backend.grizli_multibeam.bad_pa_threshold` cannot be True; "
+                "pass a positive float or false to disable PA rejection."
+            )
+        else:
+            self.bad_pa_threshold = validate_number(
+                self.bad_pa_threshold,
+                "backend.grizli_multibeam.bad_pa_threshold",
+                strictly_positive=True,
+                as_float=True,
+            )
+        self.multibeam_kwargs = validate_mapping(
+            self.multibeam_kwargs, "backend.grizli_multibeam.multibeam_kwargs"
+        )
+        self.stack_beam_kwargs = validate_mapping(
+            self.stack_beam_kwargs, "backend.grizli_multibeam.stack_beam_kwargs"
+        )
+        self.pline = validate_mapping(self.pline, "backend.grizli_multibeam.pline")
+
+    def to_dict(self, *, drop_none: bool = False) -> dict[str, Any]:
+        """
+        Serialise to a plain dictionary, preserving disabled PA rejection.
+
+        This is only necessary because TOML doesn't have a null type!
+
+        Parameters
+        ----------
+        drop_none : bool, optional
+            If ``True``, omit ``None`` fields except ``bad_pa_threshold``,
+            which is emitted as ``False`` when ``None`` so TOML round-trips
+            preserve disabled PA rejection. Default is ``False``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Plain dictionary representation of `GrizliBackendConfig`.
+        """
+        out = super().to_dict(drop_none=drop_none)
+        if drop_none and self.bad_pa_threshold is None:
+            out["bad_pa_threshold"] = False
+        return out
+
+
 class GrizliBeamBackend(SpectralDataModel):
     """
     A `SpectralDataModel` wrapper around `grizli.multifit.MultiBeam`.
@@ -464,6 +554,7 @@ class GrizliBeamBackend(SpectralDataModel):
     """
 
     backend_type: str = "grizli_multibeam"
+    config_cls: type[ConfigSection] = GrizliBackendConfig
 
     def __init__(
         self,
@@ -528,7 +619,7 @@ class GrizliBeamBackend(SpectralDataModel):
     @classmethod
     def _from_config(
         cls,
-        config: dict[str, Any],
+        config: WFSSConfig | Mapping[str, Any],
         beam_path: PathLike | None = None,
         **kwargs: Any,
     ) -> Self:
@@ -537,8 +628,9 @@ class GrizliBeamBackend(SpectralDataModel):
 
         Parameters
         ----------
-        config : dict
-            Parsed TOML configuration dictionary.
+        config : WFSSConfig | Mapping[str, Any]
+            Normalised configuration dataclass or raw configuration
+            mapping.
         beam_path : PathLike, optional
             Path to the ``*beams.fits`` file when ``beams`` is not supplied
             explicitly in ``kwargs``.
@@ -556,37 +648,31 @@ class GrizliBeamBackend(SpectralDataModel):
         FileNotFoundError
             If ``beams`` is ``None`` or points to a non-existent file.
         """
-        grism_cfg = config.get("grism", {})
-        backend_cfg = config.get("backend", {})
+        cfg = load_config(config)
+        grizli_cfg = cls.config_cls.from_dict(cfg.backend.plugin_dict(cls.backend_type))
 
-        field_name = grism_cfg.get("field_name")
+        field_name = cfg.workflow.field_name
         eff_mb_kwargs: dict[str, Any] = {}
         if field_name:
             eff_mb_kwargs["group_name"] = field_name
-        eff_mb_kwargs = recursive_merge(
-            eff_mb_kwargs, grism_cfg.get("multibeam_kwargs", {})
-        )
-        eff_mb_kwargs = recursive_merge(
-            eff_mb_kwargs, backend_cfg.get("multibeam_kwargs", {})
-        )
+        eff_mb_kwargs = recursive_merge(eff_mb_kwargs, grizli_cfg.multibeam_kwargs)
         eff_mb_kwargs = recursive_merge(
             eff_mb_kwargs, kwargs.pop("multibeam_kwargs", None) or {}
         )
 
         if "bad_pa_threshold" in kwargs:
             eff_pa = kwargs.pop("bad_pa_threshold")
-        elif "bad_pa_threshold" in backend_cfg:
-            eff_pa = backend_cfg["bad_pa_threshold"]
         else:
-            eff_pa = grism_cfg.get("bad_pa_threshold", 1.6)
-        if eff_pa is None:
-            eff_pa = backend_cfg.get(
-                "bad_pa_threshold", grism_cfg.get("bad_pa_threshold", 1.6)
-            )
+            eff_pa = grizli_cfg.bad_pa_threshold
 
-        eff_pline = kwargs.pop("pline", None)
-        if eff_pline is None:
-            eff_pline = backend_cfg.get("pline", grism_cfg.get("pline", DEFAULT_PLINE))
+        kw_pline = kwargs.pop("pline", None)
+        if kw_pline is not None:
+            eff_pline = recursive_merge(DEFAULT_PLINE, kw_pline)
+        elif grizli_cfg.pline:
+            eff_pline = recursive_merge(DEFAULT_PLINE, grizli_cfg.pline)
+        else:
+            eff_pline = dict(DEFAULT_PLINE)
+
         beams = kwargs.pop("beams", beam_path)
         if beams is None or (
             isinstance(beams, (str, PathLike)) and not Path(beams).is_file()

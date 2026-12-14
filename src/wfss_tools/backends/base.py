@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
+from os import PathLike
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -13,6 +15,8 @@ import h5py
 import numpy as np
 from astropy.wcs import WCS
 from numpy.typing import ArrayLike, NDArray
+
+from wfss_tools.config import ConfigSection, WFSSConfig, load_config
 
 if TYPE_CHECKING:
     import scipy.sparse as sp
@@ -55,6 +59,7 @@ class SpectralDataModel(ABC):
     """
 
     backend_type: str = "base"
+    config_cls: type[ConfigSection] = ConfigSection
     _registry: dict[str, type[SpectralDataModel]] = {}
     _builtin_backends: dict[str, tuple[str, str | None]] = {
         "grizli_multibeam": ("wfss_tools.backends.grizli", "grizli"),
@@ -493,14 +498,31 @@ class SpectralDataModel(ABC):
         return cls._registry[backend_type]
 
     @classmethod
-    def _from_config(cls, config: dict[str, Any], **kwargs: Any) -> Self:
+    def validate_plugin_config(cls, config: WFSSConfig) -> ConfigSection:
+        """
+        Validate the plugin-specific ``[backend.<type>]`` config subtable.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        ConfigSection
+            The validated plugin configuration dataclass.
+        """
+        return cls.config_cls.from_dict(config.backend.plugin_dict(cls.backend_type))
+
+    @classmethod
+    def _from_config(cls, config: WFSSConfig, **kwargs: Any) -> Self:
         """
         Construct an instance of this backend subclass from a config.
 
         Parameters
         ----------
-        config : dict
-            Parsed TOML configuration dictionary.
+        config : WFSSConfig
+            Normalised configuration dataclass.
         **kwargs : dict, optional
             Additional backend-specific construction keyword arguments.
 
@@ -521,21 +543,20 @@ class SpectralDataModel(ABC):
     @classmethod
     def from_config(
         cls,
-        config: dict[str, Any],
+        config: WFSSConfig | Mapping[str, Any] | PathLike | str,
         backend_type: str | None = None,
         **kwargs: Any,
     ) -> SpectralDataModel:
         """
-        Construct a registered backend subclass from a config dictionary.
+        Construct a registered backend subclass from a configuration.
 
         Parameters
         ----------
-        config : dict
-            Parsed TOML configuration dictionary.
+        config : WFSSConfig, Mapping, PathLike, or str
+            Configuration dataclass, mapping, or path to a TOML file.
         backend_type : str, optional
-            Explicit backend identifier overriding
-            ``config["backend"]["type"]`` and
-            ``config["grism"]["backend"]``, by default ``None``.
+            Explicit backend identifier overriding ``config.backend.type``,
+            by default ``None``.
         **kwargs : dict, optional
             Additional keyword arguments forwarded to the backend's
             ``_from_config`` constructor.
@@ -556,13 +577,10 @@ class SpectralDataModel(ABC):
             If the resolved backend class does not implement
             ``_from_config()``.
         """
-        eff_type = backend_type
-        if eff_type is None:
-            eff_type = config.get("backend", {}).get(
-                "type", config.get("grism", {}).get("backend", "grizli_multibeam")
-            )
+        cfg = load_config(config)
+        eff_type = backend_type if backend_type is not None else cfg.backend.type
         backend_cls = cls._resolve_backend_cls(str(eff_type))
-        return backend_cls._from_config(config, **kwargs)
+        return backend_cls._from_config(cfg, **kwargs)
 
     @classmethod
     def load_from_hdf5(cls, group: h5py.Group) -> SpectralDataModel:
