@@ -12,7 +12,7 @@ Configuration file for the Sphinx documentation builder.
 from sphinx_astropy.conf.v2 import *
 
 project = "wfss-tools"
-copyright = "2026, Peter J. Watson"
+copyright = "2024-2026, Peter J. Watson"
 author = "Peter J. Watson"
 
 import sys
@@ -36,6 +36,7 @@ version: str = ".".join(release.split(".")[:2])
 # ]
 
 automodapi_inheritance_diagram = False
+automodapi_toctreedirnm = "api"
 
 # autoapi_dirs = ["../src"]
 
@@ -52,6 +53,10 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 # html_theme = 'sphinx_rtd'
 html_theme = "pydata_sphinx_theme"
 html_static_path = []
+html_theme_options = {
+    "github_url": "https://github.com/PJ-Watson/wfss-tools",
+    "show_nav_level": 2,
+}
 
 # Don't show typehints in description or signature
 autodoc_typehints = "none"
@@ -81,6 +86,8 @@ intersphinx_mapping |= {
     "bagpipes": ("https://bagpipes.readthedocs.io/en/latest", None),
     "pypher": ("https://pypher.readthedocs.io/en/latest/", None),
     "stwcs": ("https://stwcs.readthedocs.io/en/latest/", None),
+    "photutils": ("https://photutils.readthedocs.io/en/stable/", None),
+    "reproject": ("https://reproject.readthedocs.io/en/stable/", None),
 }
 
 # Any `...` defaults to a link
