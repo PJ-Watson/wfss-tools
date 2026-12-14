@@ -5,12 +5,16 @@ from __future__ import annotations
 import datetime
 import filecmp
 import json
+import multiprocessing
 import os
+import re
 import shutil
+import sys
 import threading
 import uuid
 from collections.abc import Iterator, Mapping, MutableMapping
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +39,13 @@ __all__ = [
     "log_with_offset",
     "limit_threadpools",
     "pin_worker_threads",
+    "configure_headless_matplotlib",
+    "configure_worker_environment",
+    "get_mp_context",
+    "warmup_numba_cache",
+    "tqdm_disabled",
+    "object_log_path",
+    "redirect_object_logs",
     "atomic_write_path",
     "atomic_copy",
     "file_lock",
@@ -55,6 +66,16 @@ THREAD_ENV_VARS: tuple[str, ...] = (
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SUPPRESS_ANSI_DEFAULT = False
+_SUPPRESS_TQDM_DEFAULT = False
+_SUPPRESS_ANSI_VAR: ContextVar[bool | None] = ContextVar(
+    "_wfss_suppress_ansi", default=None
+)
+_SUPPRESS_TQDM_VAR: ContextVar[bool | None] = ContextVar(
+    "_wfss_suppress_tqdm", default=None
+)
 
 # Allow for environment variable override if necessary
 float_dtype = np.dtype(os.getenv("MULTIREGION_FLOAT_DTYPE", "f8")).type
@@ -162,6 +183,7 @@ def log_with_offset(
     logfile: Path | None = None,
     verbose: bool = True,
     timestamp: bool = True,
+    ansi: bool | None = None,
 ) -> None:
     """
     Print to previous lines on the console.
@@ -183,24 +205,148 @@ def log_with_offset(
     timestamp : bool, optional
         If ``True`` (default), messages in ``logfile`` will include the
         current timestamp.
+    ansi : bool or None, optional
+        Whether to emit ANSI cursor-control escape codes when printing to
+        the console. If ``None`` (default), ANSI codes are emitted only
+        when ANSI suppression is inactive and ``sys.stdout`` is a TTY.
     """
+    suppress_ansi = _SUPPRESS_ANSI_VAR.get()
+    if suppress_ansi is None:
+        suppress_ansi = _SUPPRESS_ANSI_DEFAULT
 
-    if verbose:
-        print(
-            (blank_lines + 1) * LINE_UP
-            + LINE_CLEAR
-            + s
-            + (blank_lines + 1) * ("\n" + LINE_CLEAR)
-            + curr_line,
-            flush=True,
+    if ansi is not None:
+        use_ansi = bool(ansi)
+    else:
+        use_ansi = not suppress_ansi and bool(
+            getattr(sys.stdout, "isatty", lambda: False)()
         )
 
-    if timestamp:
-        s = f"[{datetime.datetime.now()}] {s}"
+    clean_s = _ANSI_ESCAPE_RE.sub("", s)
+    clean_curr = _ANSI_ESCAPE_RE.sub("", curr_line)
+
+    if verbose:
+        if use_ansi:
+            print(
+                (blank_lines + 1) * LINE_UP
+                + LINE_CLEAR
+                + s
+                + (blank_lines + 1) * ("\n" + LINE_CLEAR)
+                + curr_line,
+                flush=True,
+            )
+        else:
+            line = clean_s if clean_s else clean_curr
+            if line:
+                print(line, flush=True)
 
     if logfile is not None:
-        with open(logfile, "a") as f:
-            print(s, file=f, flush=True)
+        log_msg = clean_s if clean_s else clean_curr
+        if log_msg:
+            if timestamp:
+                log_msg = f"[{datetime.datetime.now()}] {log_msg}"
+            log_path = Path(logfile)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                print(log_msg, file=f, flush=True)
+
+
+def tqdm_disabled(disable: bool | None = None) -> bool:
+    """
+    Determine whether progress bars should be suppressed in this context.
+
+    In order, this checks:
+
+    * An explicit override,
+    * The local context redirection state from `redirect_object_logs`,
+    * The worker bootstrap state from `configure_worker_environment`,
+    * The ``WFSS_DISABLE_TQDM`` environment variable.
+
+    Parameters
+    ----------
+    disable : bool or None, optional
+        Explicit override for progress bar suppression. If ``None``
+        (default), this is determined from the active runtime context.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``tqdm`` progress bars should be disabled.
+    """
+    if disable is not None:
+        return bool(disable)
+    ctx_val = _SUPPRESS_TQDM_VAR.get()
+    if ctx_val is not None:
+        return bool(ctx_val)
+    if _SUPPRESS_TQDM_DEFAULT:
+        return True
+    return os.environ.get("WFSS_DISABLE_TQDM", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def object_log_path(out_dir: PathLike, obj_id: int | str) -> Path:
+    """
+    Build the per-object log file path ``<out_dir>/logs/<obj_id>.log``.
+
+    Parameters
+    ----------
+    out_dir : PathLike
+        Workflow output directory for the dataset or galaxy run.
+    obj_id : int or str
+        Source object identifier.
+
+    Returns
+    -------
+    Path
+        Path to ``<out_dir>/logs/<obj_id>.log``.
+    """
+    return Path(out_dir) / "logs" / f"{obj_id}.log"
+
+
+@contextmanager
+def redirect_object_logs(
+    log_path: PathLike,
+    *,
+    suppress_tqdm: bool = True,
+    suppress_ansi: bool = True,
+) -> Iterator[Path]:
+    """
+    Route ``stdout`` and ``stderr`` for an object run into a log file.
+
+    While active, suppresses ANSI cursor escapes in `log_with_offset` and
+    (by default) disables nested ``tqdm`` progress bars via
+    `tqdm_disabled`.
+
+    Parameters
+    ----------
+    log_path : PathLike
+        The destination log file path (created with parent directories if
+        absent; opened in append mode).
+    suppress_tqdm : bool, optional
+        Disable inner ``tqdm`` progress bars while redirecting. By default
+        ``True``.
+    suppress_ansi : bool, optional
+        Strip ANSI cursor escapes from `log_with_offset` output while
+        redirecting. By default ``True``.
+
+    Yields
+    ------
+    Path
+        Resolved path to the active log file.
+    """
+    target = Path(log_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tok_ansi = _SUPPRESS_ANSI_VAR.set(bool(suppress_ansi))
+    tok_tqdm = _SUPPRESS_TQDM_VAR.set(bool(suppress_tqdm))
+    try:
+        with open(target, "a", encoding="utf-8", buffering=1) as fh:
+            with redirect_stdout(fh), redirect_stderr(fh):
+                yield target
+    finally:
+        _SUPPRESS_TQDM_VAR.reset(tok_tqdm)
+        _SUPPRESS_ANSI_VAR.reset(tok_ansi)
 
 
 def parse_filter_from_header(
@@ -518,7 +664,9 @@ def pin_worker_threads(
 
 
 def _preserve_suffix(path: Path) -> str:
-    """Return the compound compressed extension or final suffix of ``path``."""
+    """
+    Return the compound compressed extension or final suffix of ``path``.
+    """
     suffixes = path.suffixes
     if (
         len(suffixes) >= 2
@@ -656,3 +804,264 @@ def file_lock(lock_path: PathLike) -> Iterator[None]:
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def configure_headless_matplotlib() -> None:
+    """
+    Switch Matplotlib to the non-interactive ``"Agg"`` backend.
+
+    Sets ``MPLBACKEND="Agg"`` and switches the active backend via
+    ``matplotlib.use("Agg", force=True)`` if ``matplotlib`` is importable.
+    """
+    os.environ["MPLBACKEND"] = "Agg"
+    try:
+        import matplotlib
+    except ImportError:
+        return
+    matplotlib.use("Agg", force=True)
+
+
+def configure_worker_environment(
+    n_threads: int = 1,
+    *,
+    headless_matplotlib: bool = True,
+    suppress_tqdm: bool = True,
+    suppress_ansi: bool = True,
+) -> None:
+    """
+    Bootstrap a parallel worker process with safe thread and I/O defaults.
+
+    Pins BLAS and OpenMP thread pools, optionally forces headless ``Agg``
+    Matplotlib rendering, and configures non-TTY progress bar and ANSI
+    escape character suppression in the output.
+
+    Parameters
+    ----------
+    n_threads : int, optional
+        Maximum BLAS/OpenMP threads permitted inside the worker. By default
+        ``1``.
+    headless_matplotlib : bool, optional
+        If ``True`` (default), configure Matplotlib with ``"Agg"``.
+    suppress_tqdm : bool, optional
+        If ``True`` (default), suppress nested ``tqdm`` progress bars via
+        `tqdm_disabled` and ``WFSS_DISABLE_TQDM=1``.
+    suppress_ansi : bool, optional
+        If ``True`` (default), suppress ANSI cursor escapes in
+        `log_with_offset`.
+    """
+    global _SUPPRESS_ANSI_DEFAULT, _SUPPRESS_TQDM_DEFAULT
+
+    pin_worker_threads(n_threads)
+    if headless_matplotlib:
+        configure_headless_matplotlib()
+
+    _SUPPRESS_TQDM_DEFAULT = bool(suppress_tqdm)
+    _SUPPRESS_ANSI_DEFAULT = bool(suppress_ansi)
+    if suppress_tqdm:
+        os.environ["WFSS_DISABLE_TQDM"] = "1"
+
+
+def get_mp_context(
+    method: str | None = None,
+    *,
+    allow_fork: bool = False,
+) -> multiprocessing.context.BaseContext:
+    """
+    Return a thread-safe multiprocessing context avoiding ``"fork"``.
+
+    Defaults to ``"forkserver"`` when supported on POSIX (falling back to
+    ``"spawn"``), or uses ``WFSS_MP_START_METHOD`` when set. Rejects
+    ``"fork"`` unless ``allow_fork=True`` because forking after OpenMP,
+    HDF5, or Numba initialisation causes deadlocks and corrupted locks.
+
+    Parameters
+    ----------
+    method : {'forkserver', 'spawn', 'fork'} or None, optional
+        Explicit multiprocessing start method. If ``None`` (default), uses
+        ``WFSS_MP_START_METHOD`` or selects ``"forkserver"`` / ``"spawn"``.
+    allow_fork : bool, optional
+        If ``True``, permit returning the ``"fork"`` context when
+        explicitly requested. By default ``False``.
+
+    Returns
+    -------
+    multiprocessing.context.BaseContext
+        The configured multiprocessing context.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is unsupported or resolves to ``"fork"`` while
+        ``allow_fork=False``.
+    """
+    available = multiprocessing.get_all_start_methods()
+    eff_method = (
+        method if method is not None else os.environ.get("WFSS_MP_START_METHOD")
+    )
+    if not eff_method:
+        eff_method = "forkserver" if "forkserver" in available else "spawn"
+    if eff_method not in available:
+        raise ValueError(
+            f"Unsupported multiprocessing start method {eff_method!r}; "
+            f"available methods: {available}."
+        )
+    if eff_method == "fork" and not allow_fork:
+        raise ValueError(
+            "The 'fork' start method is unsafe after OpenMP/HDF5/Numba imports; "
+            "use 'forkserver' or 'spawn', or pass `allow_fork=True`."
+        )
+    return multiprocessing.get_context(eff_method)
+
+
+def warmup_numba_cache(*, include_optional: bool = True) -> list[str]:
+    """
+    Pre-compile cached Numba kernels in the parent process.
+
+    Compiling each ``@jit(..., cache=True)`` kernel once avoids concurrent
+    workers racing on ``.nbc`` / ``.nbi`` cache files when starting in
+    parallel.
+
+    Note that this function will have to be updated to include any future
+    functions also requiring compilation.
+
+    Also note that I still need to check how this interacts with JAX, so
+    there's a high chance this won't yet work well with the Roman disperser
+    models.
+
+    Parameters
+    ----------
+    include_optional : bool, optional
+        If ``True`` (default), also warm optional ``grizli`` backend and
+        spectral-resampling kernels when their dependencies are installed.
+
+    Returns
+    -------
+    list[str]
+        Names of the Numba kernels compiled or loaded from cache.
+    """
+    warmed: list[str] = []
+    with limit_threadpools(1):
+        from wfss_tools.fitting.nnls import _nnls_gram_cd
+        from wfss_tools.imaging.reproject import (
+            _reproject_subpixel_fast_numba,
+            shift_and_accumulate_2d,
+        )
+
+        for dtype in (np.float32, np.float64):
+            in_sci = np.zeros((2, 2), dtype=dtype)
+            in_wht = np.ones((2, 2), dtype=dtype)
+            out_sci = np.zeros((2, 2), dtype=dtype)
+            out_wht = np.zeros((2, 2), dtype=dtype)
+            shift_and_accumulate_2d(in_sci, in_wht, 0.5, 0.5, out_sci, out_wht)
+        warmed.append("shift_and_accumulate_2d")
+
+        in_sub = np.zeros((2, 2), dtype=np.float32)
+        out_sub = np.zeros((2, 2), dtype=np.float32)
+        map_xy = np.zeros((3, 3), dtype=np.float64)
+        _reproject_subpixel_fast_numba(in_sub, map_xy, map_xy, out_sub, 2, 1.0)
+        warmed.append("_reproject_subpixel_fast_numba")
+
+        _nnls_gram_cd(
+            np.eye(2, dtype=np.float64),
+            np.ones(2, dtype=np.float64),
+            max_iters=1,
+            tol=1e-8,
+        )
+        warmed.append("_nnls_gram_cd")
+
+        if include_optional:
+            try:
+                from wfss_tools.backends.grizli import (
+                    _collect_active_cols,
+                    _disperse_beam_chunk_dense,
+                    _disperse_to_csc_chunk,
+                    _normalise_csc_cols,
+                )
+
+                _collect_active_cols(
+                    np.zeros(1, dtype=np.int64),
+                    np.zeros(1, dtype=np.int64),
+                    np.zeros(1, dtype=np.int32),
+                    1,
+                    1,
+                    np.zeros(1, dtype=np.bool_),
+                    0,
+                )
+                warmed.append("_collect_active_cols")
+
+                seg_chunk = np.zeros(0, dtype=np.int64)
+                keep_mask = np.zeros((1, 1), dtype=np.bool_)
+                col_map = np.full((1, 1), -1, dtype=np.int32)
+                spec_b = np.zeros((1, 1), dtype=float_dtype)
+                indptr64 = np.zeros(2, dtype=np.int64)
+                arr_f = np.zeros(1, dtype=float_dtype)
+                arr_i64 = np.zeros(1, dtype=np.int64)
+                arr_i32 = np.zeros(1, dtype=np.int32)
+                norm_sq = np.zeros(1, dtype=np.float64)
+
+                _disperse_to_csc_chunk(
+                    seg_chunk,
+                    keep_mask,
+                    col_map,
+                    spec_b,
+                    indptr64,
+                    arr_f,
+                    arr_i64,
+                    indptr64,
+                    arr_i32,
+                    arr_i32,
+                    arr_i64,
+                    arr_f,
+                    arr_f,
+                    1,
+                    1,
+                    arr_i64,
+                    arr_f,
+                    arr_i32,
+                    norm_sq,
+                    True,
+                    arr_f,
+                )
+                warmed.append("_disperse_to_csc_chunk")
+
+                _normalise_csc_cols(
+                    np.zeros(0, dtype=np.int32),
+                    np.zeros(2, dtype=np.int32),
+                    arr_f,
+                    norm_sq,
+                )
+                warmed.append("_normalise_csc_cols")
+
+                out_dense = np.zeros((1, 1), dtype=float_dtype)
+                _disperse_beam_chunk_dense(
+                    seg_chunk,
+                    1,
+                    spec_b,
+                    indptr64,
+                    arr_f,
+                    arr_i64,
+                    indptr64,
+                    arr_i32,
+                    arr_i64,
+                    arr_f,
+                    arr_i32,
+                    1,
+                    1,
+                    out_dense,
+                    True,
+                )
+                warmed.append("_disperse_beam_chunk_dense")
+            except ImportError:
+                pass
+
+            try:
+                from grizli.utils_numba.interp import interp_conserve_c
+
+                x_grid = np.array([1.0, 2.0], dtype=np.float64)
+                y_vals = np.array([1.0, 2.0], dtype=np.float64)
+                interp_conserve_c(x_grid, x_grid, y_vals)
+                warmed.append("interp_conserve_c")
+            except ImportError:
+                pass
+
+    return warmed

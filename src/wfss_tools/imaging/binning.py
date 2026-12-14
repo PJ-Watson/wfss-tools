@@ -6,7 +6,6 @@ from os import PathLike
 from typing import Any
 
 import astropy.visualization as astrovis
-import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
@@ -14,6 +13,8 @@ from astropy.wcs import WCS
 from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 from tqdm import tqdm
+
+from wfss_tools.utils import tqdm_disabled
 
 try:
     from powerbin import PowerBin
@@ -315,6 +316,8 @@ def constrained_adaptive(
     print(f"Total bins: {len(_all_unq)} (Hex: {num_hex_bins}, Voronoi: {num_vor_bins})")
 
     if plot:
+        import matplotlib.pyplot as plt
+
         fig, axs = plt.subplots(2, 2, sharex=True, sharey=True, constrained_layout=True)
 
         img_norm = astrovis.ImageNormalize(
@@ -794,7 +797,7 @@ def colour_aggregate(
 
     kd = KDTree(m_C)
 
-    with tqdm(unit=" pixels binned") as progress:
+    with tqdm(unit=" pixels binned", disable=tqdm_disabled()) as progress:
 
         while avail_idxs.any():
 
@@ -843,6 +846,7 @@ def colour_aggregate(
     binned_s_n = binned_signal / binned_noise
 
     if plot:
+        import matplotlib.pyplot as plt
 
         fig, axs = plt.subplots(2, 2, sharex=True, sharey=True, constrained_layout=True)
 

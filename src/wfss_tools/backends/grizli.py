@@ -38,6 +38,7 @@ from wfss_tools.config import (
     validate_number,
 )
 from wfss_tools.utils import (
+    atomic_write_path,
     dumps_numpy_json,
     float_dtype,
     limit_threadpools,
@@ -1957,6 +1958,7 @@ class GrizliBeamBackend(SpectralDataModel):
         line_hdu.writeto(line_fits_path, output_verify="silentfix", overwrite=True)
 
         if save_png and "DSCI" in line_hdu:
+            import matplotlib.pyplot as plt
             from grizli.fitting import show_drizzled_lines
 
             scale = 4.0e-19 / max(b.beam.total_flux for b in self.mb.beams)
@@ -1978,7 +1980,12 @@ class GrizliBeamBackend(SpectralDataModel):
                     "SIII-9531",
                 ],
             )
-            fig.savefig(out_dir / f"{stem}.line.png")
+            if fig is not None:
+                try:
+                    with atomic_write_path(out_dir / f"{stem}.line.png") as tmp_png:
+                        fig.savefig(tmp_png)
+                finally:
+                    plt.close(fig)
 
         return line_fits_path
 

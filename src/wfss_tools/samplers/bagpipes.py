@@ -28,11 +28,12 @@ from numpy.typing import ArrayLike, NDArray
 from wfss_tools.config import ConfigSection, resolve_n_cores, validate_number
 from wfss_tools.samplers.base import TemplateSampler
 from wfss_tools.utils import (
+    configure_worker_environment,
     dumps_numpy_json,
     float_dtype,
+    get_mp_context,
     limit_threadpools,
     loads_numpy_json,
-    pin_worker_threads,
 )
 
 __all__ = ["BagpipesSamplerConfig", "BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
@@ -135,7 +136,7 @@ def init_bagpipes_spec_gen(
         Angstroms.
     """
 
-    pin_worker_threads(1)
+    configure_worker_environment(1, suppress_tqdm=False, suppress_ansi=False)
 
     global spec_generator
     spec_generator = BagpipesSpecGenerator(
@@ -1070,7 +1071,12 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         return model_seeds, extra_region_idxs
 
-    def initialise_process_pool(self, cpu_count: int) -> None:
+    def initialise_process_pool(
+        self,
+        cpu_count: int,
+        *,
+        start_method: str | None = None,
+    ) -> None:
         """
         Initialise a pool of processes.
 
@@ -1084,6 +1090,10 @@ class BagpipesTemplateSampler(TemplateSampler):
         cpu_count : int
             The number of processes to create. Negative values resolve via
             `~wfss_tools.config.resolve_n_cores`.
+        start_method : {'forkserver', 'spawn', 'fork'} or None, optional
+            Multiprocessing start method passed to
+            `~wfss_tools.utils.get_mp_context`. By default ``None``
+            (selects ``"forkserver"`` or ``"spawn"``).
         """
         eff_cpu_count = resolve_n_cores(cpu_count)
         if hasattr(self, "_process_pool"):
@@ -1091,7 +1101,8 @@ class BagpipesTemplateSampler(TemplateSampler):
             self._process_pool.terminate()
             del self._process_pool
 
-        self._process_pool = multiprocessing.Pool(
+        ctx = get_mp_context(start_method)
+        self._process_pool = ctx.Pool(
             processes=eff_cpu_count,
             initializer=init_bagpipes_spec_gen,
             initargs=(self.fit_instructions, self.veldisp, self.spec_wavs),

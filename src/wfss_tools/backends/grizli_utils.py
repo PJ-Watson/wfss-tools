@@ -11,6 +11,7 @@ from tqdm import tqdm
 
 from wfss_tools.imaging.psf import gen_stpsf
 from wfss_tools.imaging.reproject import shift_and_accumulate_2d
+from wfss_tools.utils import tqdm_disabled
 
 __all__ = ["cluster_beams_centres", "gen_stacked_beams", "gen_psf"]
 
@@ -144,7 +145,9 @@ def gen_stacked_beams(
 
     new_beam_list = []
 
-    for filt, pa_info in tqdm(mb.PA.items(), desc="Stacking beams"):
+    for filt, pa_info in tqdm(
+        mb.PA.items(), desc="Stacking beams", disable=tqdm_disabled()
+    ):
         for pa, pa_beam_idxs in pa_info.items():
 
             pa_beam_idxs = np.array(pa_beam_idxs)
