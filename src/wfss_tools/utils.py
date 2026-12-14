@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from astropy.io import fits
     from numpy.typing import ArrayLike
 
 __all__ = [
     "recursive_merge",
     "seg_slice",
+    "parse_filter_from_header",
     "log_with_offset",
     "LINE_UP",
     "LINE_CLEAR",
@@ -160,5 +162,78 @@ def log_with_offset(
     if logfile is not None:
         with open(logfile, "a") as f:
             print(s, file=f, flush=True)
+
+
+def parse_filter_from_header(
+    header: fits.Header | Mapping[str, str],
+    filter_only: bool = False,
+    jwst_detector: bool = False,
+) -> str:
+    """
+    Parse the filter or dispersive-element name from a FITS header.
+
+    Supports HST (`ACS`, `WFPC2`, `WFC3`), JWST (`NIRISS`, `NIRCAM`,
+    `MIRI`), Roman (`WFI`), and generic FITS headers.
+
+    Parameters
+    ----------
+    header : astropy.io.fits.Header or Mapping[str, str]
+        FITS header or header-like mapping containing instrument keywords.
+    filter_only : bool, optional
+        If `True`, return only the `FILTER` keyword for JWST instruments
+        with both `FILTER` and `PUPIL` wheels (`NIRISS`, `NIRCAM`),
+        omitting the pupil element. Default is `False`.
+    jwst_detector : bool, optional
+        If `True`, prepend the `DETECTOR` name for `NIRISS` and `NIRCAM`
+        (replacing `"LONG"` with `"5"` for `NIRCAM`). Default is `False`.
+
+    Returns
+    -------
+    str
+        Uppercase filter or combined pupil-filter string.
+
+    Raises
+    ------
+    KeyError
+        If no recognised filter keyword is present in `header`.
+    """
+    instrume = str(header.get("INSTRUME", "N/A")).strip()
+
+    if instrume == "ACS":
+        filt = str(header["FILTER1"])
+        for i in (1, 2):
+            candidate = str(header[f"FILTER{i}"])
+            if "CLEAR" not in candidate:
+                filt = candidate
+                break
+    elif instrume == "WFPC2":
+        filt = str(header["FILTNAM1"])
+    elif instrume == "NIRISS":
+        if filter_only:
+            filt = str(header["FILTER"])
+        else:
+            filt = f"{header['PUPIL']}-{header['FILTER']}"
+        if jwst_detector:
+            filt = f"{header['DETECTOR']}-{filt}"
+    elif instrume == "NIRCAM":
+        if filter_only:
+            filt = str(header["FILTER"])
+        else:
+            filt = f"{header['FILTER']}-{header['PUPIL']}"
+        if jwst_detector:
+            filt = f"{header['DETECTOR']}-{filt}".replace("LONG", "5")
+    elif "FILTER" in header:
+        filt = str(header["FILTER"])
+    elif "ELEMENT" in header:
+        filt = str(header["ELEMENT"])
+    elif "OPTICAL_ELEMENT" in header:
+        filt = str(header["OPTICAL_ELEMENT"])
+    else:
+        raise KeyError(
+            "Could not determine filter from header keywords "
+            "(expected 'FILTER', 'ELEMENT', or 'OPTICAL_ELEMENT')."
+        )
+
+    return filt.upper()
 
     return

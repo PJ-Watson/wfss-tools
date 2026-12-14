@@ -1,13 +1,14 @@
 """
-A complete pipeline for processing JWST/NIRISS data.
+Spatially-resolved multi-region spectral fitting for WFSS data.
 
-Originally developed for the GLASS-JWST ERS collaboration, and
-since extended to work with any WFSS dataset.
+Originally developed for JWST/NIRISS with the GLASS-JWST ERS
+collaboration, and generalised to support any wide-field slitless
+spectroscopy dataset and spectral data backend.
 """
 
 import warnings
 
-# Quiet some of the common the grizli-induced warnings
+# Quiet common Astropy and numerical warnings emitted during FITS/WCS handling
 from astropy.io.fits.verify import VerifyWarning
 from astropy.units import UnitsWarning
 from astropy.wcs import FITSFixedWarning

@@ -13,6 +13,8 @@ from astropy.table import Table
 from numpy.typing import ArrayLike
 from tqdm import tqdm
 
+from wfss_tools.utils import parse_filter_from_header
+
 if TYPE_CHECKING:
     from grizli.multifit import MultiBeam
 
@@ -48,26 +50,19 @@ def parse_images_from_pattern(img_dir: os.PathLike, pattern: str = "*.fits") -> 
         location.
     """
 
-    try:
-        from grizli import utils as grizli_utils
-    except ImportError as exc:
-        raise ImportError(
-            "`grizli` is required for `parse_images_from_pattern()`. "
-            "Install it with `pip install wfss-tools[grizli]`."
-        ) from exc
-
     out_dict = {}
-    for i, filepath in enumerate(img_dir.glob(f"{pattern}")):
+    img_dir = Path(img_dir)
+    for filepath in img_dir.glob(f"{pattern}"):
         print(filepath.name)
         hdr = fits.getheader(filepath)
 
         key = f"{hdr["TELESCOP"]}-{hdr["INSTRUME"]}-"
-        filt = grizli_utils.parse_filter_from_header(hdr)
+        filt = parse_filter_from_header(hdr)
         key += f"{filt.removeprefix("F150W2-").removesuffix("-CLEAR")}"
         key = key.lower()
 
         out_dict[key] = {
-            "filt": grizli_utils.parse_filter_from_header(hdr, filter_only=True),
+            "filt": parse_filter_from_header(hdr, filter_only=True),
             "pupil": hdr.get("PUPIL", "UNKNOWN"),
             "detector": hdr["DETECTOR"],
             "instrument": hdr["INSTRUME"],

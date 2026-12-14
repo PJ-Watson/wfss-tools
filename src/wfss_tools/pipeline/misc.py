@@ -9,7 +9,6 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
-from grizli import prep
 from numpy.typing import ArrayLike
 
 __all__ = ["parse_files_grizli_aws", "regen_catalogue"]
@@ -185,7 +184,7 @@ def regen_catalogue(
     bkg_only=False,
     bkg_params={"bw": 64, "bh": 64, "fw": 3, "fh": 3, "pixel_scale": 0.06},
     verbose=True,
-    phot_apertures=prep.SEXTRACTOR_PHOT_APERTURES_ARCSEC,
+    phot_apertures=None,
     aper_segmask=False,
     prefer_var_image=True,
     rescale_weight=False,
@@ -201,7 +200,7 @@ def regen_catalogue(
     subpix=0,
     mask_kron=False,
     max_total_corr=2,
-    detection_params=prep.SEP_DETECT_PARAMS,
+    detection_params=None,
     bkg_mask=None,
     pixel_scale=0.06,
     log=False,
@@ -372,7 +371,18 @@ def regen_catalogue(
         Source catalogue.
     """
 
-    from grizli import utils
+    try:
+        from grizli import prep, utils
+    except ImportError as exc:
+        raise ImportError(
+            "`grizli` is required for `regen_catalogue()`. "
+            "Install it with `pip install wfss-tools[grizli]`."
+        ) from exc
+
+    if phot_apertures is None:
+        phot_apertures = prep.SEXTRACTOR_PHOT_APERTURES_ARCSEC
+    if detection_params is None:
+        detection_params = prep.SEP_DETECT_PARAMS
 
     if log:
         frame = inspect.currentframe()
