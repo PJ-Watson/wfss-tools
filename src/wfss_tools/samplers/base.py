@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores
-from wfss_tools.utils import float_dtype
+from wfss_tools.utils import float_dtype, get_mp_context
 
 __all__ = ["TemplateSampler"]
 
@@ -113,7 +113,12 @@ class TemplateSampler:
         """
         self.__del__()
 
-    def initialise_process_pool(self, cpu_count: int) -> None:
+    def initialise_process_pool(
+        self,
+        cpu_count: int,
+        *,
+        start_method: str | None = None,
+    ) -> None:
         """
         Initialise a pool of processes.
 
@@ -125,6 +130,10 @@ class TemplateSampler:
         cpu_count : int
             The number of processes to create. Negative values resolve via
             `~wfss_tools.config.resolve_n_cores`.
+        start_method : {'forkserver', 'spawn', 'fork'} or None, optional
+            Multiprocessing start method passed to
+            `~wfss_tools.utils.get_mp_context`. By default ``None``
+            (selects ``"forkserver"`` or ``"spawn"``).
         """
         eff_cpu_count = resolve_n_cores(cpu_count)
         if hasattr(self, "_process_pool"):
@@ -132,7 +141,8 @@ class TemplateSampler:
             self._process_pool.terminate()
             del self._process_pool
 
-        self._process_pool = multiprocessing.Pool(
+        ctx = get_mp_context(start_method)
+        self._process_pool = ctx.Pool(
             processes=eff_cpu_count,
         )
         self._process_pool_size = eff_cpu_count

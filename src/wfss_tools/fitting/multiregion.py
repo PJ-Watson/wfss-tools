@@ -36,6 +36,7 @@ from wfss_tools.utils import (
     limit_threadpools,
     loads_numpy_json,
     log_with_offset,
+    tqdm_disabled,
 )
 
 __all__ = [
@@ -766,6 +767,9 @@ class MultiRegionFit:
         n_shifted_samples: int = 1,
         cache_spec: bool = False,
         checkpoint_interval: int = 1,
+        verbose: bool = True,
+        logfile: PathLike | None = None,
+        disable_tqdm: bool | None = None,
         **extra_kwargs: Any,
     ) -> Path:
         """
@@ -872,6 +876,16 @@ class MultiRegionFit:
         checkpoint_interval : int, optional
             Write progress to ``self.output_table_path`` every
             ``checkpoint_interval`` iterations, by default ``1``.
+        verbose : bool, optional
+            Whether to print fitting progress via
+            `~wfss_tools.utils.log_with_offset`, by default ``True``.
+        logfile : PathLike or None, optional
+            Optional path to a log file passed to
+            `~wfss_tools.utils.log_with_offset`, by default ``None``.
+        disable_tqdm : bool or None, optional
+            Explicit override controlling nested ``tqdm`` progress bars in
+            `gen_line_maps`. If ``None`` (default), delegates to
+            `~wfss_tools.utils.tqdm_disabled`.
         **extra_kwargs : dict
             Any additional keyword arguments accepted for configuration
             compatibility.
@@ -893,6 +907,7 @@ class MultiRegionFit:
                 "`template_sampler` must be supplied to `MultiRegionFit` or `fit_at_z()`."
             )
 
+        eff_logfile = Path(logfile) if logfile is not None else None
         self.obj_z = float(z)
         eff_cpu_count = _resolve_cpu_count(cpu_count)
         eff_nnls_threads = (
@@ -1063,7 +1078,12 @@ class MultiRegionFit:
                         )
                     else:
                         curr_line = "Minimum chi2: ---"
-                    log_with_offset("", curr_line=curr_line)
+                    log_with_offset(
+                        "",
+                        curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
+                    )
 
                     # On the final iteration, reuse the samples from the current
                     # best-fit solution
@@ -1090,18 +1110,32 @@ class MultiRegionFit:
                     log_with_offset(
                         f"Iteration {iteration}, {model_seeds=}, {id_shifts=}",
                         curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
                     )
                     t0 = time()
 
-                    log_with_offset("Generating models...", curr_line=curr_line)
+                    log_with_offset(
+                        "Generating models...",
+                        curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
+                    )
                     model_spectra = self._get_spectra_for_seeds(model_seeds, id_shifts)
                     t0p5 = time()
                     log_with_offset(
                         LINE_UP + f"Generating models...    DONE in {t0p5 - t0:.3f}s",
                         curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
                     )
 
-                    log_with_offset("Forward modelling...", curr_line=curr_line)
+                    log_with_offset(
+                        "Forward modelling...",
+                        curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
+                    )
                     keep_mask = deduplicate_region_spectra(
                         model_spectra,
                         template_ids=getattr(
@@ -1152,18 +1186,30 @@ class MultiRegionFit:
                     log_with_offset(
                         LINE_UP + f"Forward modelling...    DONE in {t1 - t0p5:.3f}s",
                         curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
                     )
 
                     # Change the max iters and tolerance for the final iteration
                     if is_final_stage:
-                        log_with_offset("Final iteration", curr_line=curr_line)
+                        log_with_offset(
+                            "Final iteration",
+                            curr_line=curr_line,
+                            logfile=eff_logfile,
+                            verbose=verbose,
+                        )
                         _nnls_i = int(nnls_iters_arr[-1])
                         _nnls_t = float(nnls_tol_arr[-1])
                     else:
                         _nnls_i = int(nnls_iters_arr[0])
                         _nnls_t = float(nnls_tol_arr[0])
 
-                    log_with_offset("NNLS fitting...         ", curr_line=curr_line)
+                    log_with_offset(
+                        "NNLS fitting...         ",
+                        curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
+                    )
                     coeffs_scaled, solve_iters = _solve_nnls(
                         X_design,
                         y_scaled,
@@ -1177,6 +1223,8 @@ class MultiRegionFit:
                     log_with_offset(
                         LINE_UP + f"NNLS fitting...         DONE in {t2 - t1:.3f}s",
                         curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
                     )
 
                     out_coeffs = np.zeros(total_cols, dtype=float_dtype)
@@ -1235,7 +1283,10 @@ class MultiRegionFit:
                             )
 
                     log_with_offset(
-                        f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
+                        f"Iteration {iteration}: chi2={chi2:.3f}",
+                        curr_line=curr_line,
+                        logfile=eff_logfile,
+                        verbose=verbose,
                     )
 
             # Safely extract best-fit solution
@@ -1345,6 +1396,7 @@ class MultiRegionFit:
                     out_dir=multireg_out_dir,
                     cpu_count=eff_cpu_count,
                     memmap=memmap,
+                    disable_tqdm=disable_tqdm,
                 )
 
             return fit_hdf5_path
@@ -1668,6 +1720,7 @@ class MultiRegionFit:
         save_png: bool = True,
         cpu_count: int = -1,
         memmap: bool = False,
+        disable_tqdm: bool | None = None,
         **backend_kwargs: Any,
     ) -> Path | None:
         """
@@ -1696,6 +1749,10 @@ class MultiRegionFit:
         memmap : bool, optional
             Whether to use a memory-mapped fallback buffer, by default
             ``False``.
+        disable_tqdm : bool or None, optional
+            Explicit override controlling the emission-line ``tqdm``
+            progress bar. If ``None`` (default), delegates to
+            `~wfss_tools.utils.tqdm_disabled`.
         **backend_kwargs : dict
             Additional keyword arguments forwarded to
             ``self.data_model.save_line_maps``.
@@ -1740,6 +1797,7 @@ class MultiRegionFit:
                 use_lines,
                 desc="Generating emission line maps",
                 total=len(use_lines),
+                disable=tqdm_disabled(disable_tqdm),
             ):
                 if not self.data_model.covers_wavelength(
                     l_v["wave"] * (1.0 + self.obj_z)

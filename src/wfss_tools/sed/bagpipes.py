@@ -449,10 +449,10 @@ class Bagpipes2D(SEDFitter2D):
             ``self.remake_atlas``.
         n_cores_atlas : int | None, optional
             The number of processes to use when generating the model grid.
-            If set to ``0``, the code will run on a single process. If set
-            to an integer less than 0, this will run on the number of
-            cores returned by `multiprocessing.cpu_count`. If ``None``
-            (default), uses ``self.n_cores``.
+            If set to ``0`` or ``1``, the code will run on a single
+            process. If set to an integer less than 0, this resolves via
+            `~wfss_tools.config.resolve_n_cores` to the process CPU
+            affinity count. If ``None`` (default), uses ``self.n_cores``.
 
         Returns
         -------
@@ -555,10 +555,11 @@ class Bagpipes2D(SEDFitter2D):
             the bin ID, by default ``"bin_id"``.
         n_cores : int | None, optional
             The number of processes to use when fitting the catalogue.
-            If set to ``0``, the code will run on a single process. If set
-            to an integer less than 0, this will run on the number of
-            cores returned by `multiprocessing.cpu_count`. If ``None``
-            (default), uses ``self.n_cores_fit``.
+            If set to ``0`` or ``1``, the code will run on a single
+            process. If set to an integer less than 0, this resolves via
+            `~wfss_tools.config.resolve_n_cores` to the process CPU
+            affinity count. If ``None`` (default), uses
+            ``self.n_cores_fit``.
         obj_z : float | ArrayLike | None, optional
             This can be used to override the redshift used for fitting, in
             case of a mismatch between the model atlas and the object of

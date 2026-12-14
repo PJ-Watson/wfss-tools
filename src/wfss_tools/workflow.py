@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from wfss_tools.config import WFSSConfig, load_config
+from wfss_tools.config import WFSSConfig, load_config, resolve_paths
 from wfss_tools.fitting.multiregion import MultiRegionFit
 from wfss_tools.imaging.aligner import BeamAligner
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
+from wfss_tools.utils import object_log_path, redirect_object_logs
 
 if TYPE_CHECKING:
     from wfss_tools.backends.base import SpectralDataModel
@@ -50,6 +52,15 @@ class MultiRegionManager:
         An explicit `~wfss_tools.backends.base.SpectralDataModel`
         observational backend passed through to Stage 1 alignment and
         Stage 3 fitting, by default ``None``.
+    log_to_file : bool, optional
+        If ``True``, route console output for all stages into a per-object
+        log file at ``log_path`` (defaulting to
+        ``<out_dir>/logs/<obj_id>.log``) and suppress ANSI cursor escapes
+        and inner progress bars. By default ``False``.
+    log_path : PathLike | None, optional
+        Optional explicit log file path overriding
+        ``<out_dir>/logs/<obj_id>.log`` when ``log_to_file=True``. By
+        default ``None``.
     """
 
     def __init__(
@@ -59,6 +70,8 @@ class MultiRegionManager:
         obj_z: float,
         sed_fitter: SEDFitter2D | None = None,
         data_model: SpectralDataModel | None = None,
+        log_to_file: bool = False,
+        log_path: PathLike | None = None,
     ):
         self.config_path = (
             Path(config_path) if isinstance(config_path, (PathLike, str)) else None
@@ -68,11 +81,34 @@ class MultiRegionManager:
         self.data_model = data_model
 
         self.config = load_config(config_path)
+        self.out_dir = resolve_paths(self.config)["out_dir"]
+        self.log_to_file = bool(log_to_file)
+        self.log_path = (
+            Path(log_path)
+            if log_path is not None
+            else object_log_path(self.out_dir, self.obj_id)
+        )
+        self._log_redirect_active = False
 
         if sed_fitter is not None:
             self.sed_fitter = sed_fitter
         else:
             self.sed_fitter = SEDFitter2D.from_config(self.config, obj_z=self.obj_z)
+
+    @contextmanager
+    def _stage_log_context(self) -> Iterator[None]:
+        """Redirect output to ``self.log_path`` once across nested stage calls."""
+        if not self.log_to_file or self._log_redirect_active:
+            with nullcontext():
+                yield
+            return
+
+        self._log_redirect_active = True
+        try:
+            with redirect_object_logs(self.log_path):
+                yield
+        finally:
+            self._log_redirect_active = False
 
     def run_alignment(self, **kwargs) -> tuple[Path | None, Path]:
         """
@@ -93,14 +129,15 @@ class MultiRegionManager:
             The location of the binned photometry and segmentation map
             FITS file.
         """
-        if self.data_model is not None and "data_model" not in kwargs:
-            kwargs["data_model"] = self.data_model
-        aligner = BeamAligner(
-            obj_id=self.obj_id,
-            config=self.config,
-            **kwargs,
-        )
-        return aligner.run_all()
+        with self._stage_log_context():
+            if self.data_model is not None and "data_model" not in kwargs:
+                kwargs["data_model"] = self.data_model
+            aligner = BeamAligner(
+                obj_id=self.obj_id,
+                config=self.config,
+                **kwargs,
+            )
+            return aligner.run_all()
 
     def run_sed_fit(self, binned_data_path: PathLike, **kwargs) -> SEDFitResult:
         """
@@ -120,7 +157,8 @@ class MultiRegionManager:
         SEDFitResult
             The standardised Stage 2 SED fitting output dataclass.
         """
-        return self.sed_fitter.fit(binned_data_path=binned_data_path, **kwargs)
+        with self._stage_log_context():
+            return self.sed_fitter.fit(binned_data_path=binned_data_path, **kwargs)
 
     def run_grism_fit(
         self,
@@ -156,49 +194,52 @@ class MultiRegionManager:
         Path
             The path to the self-contained HDF5 fit archive.
         """
-        eff_data_model = data_model if data_model is not None else self.data_model
-        with MultiRegionFit(
-            config=self.config,
-            obj_id=self.obj_id,
-            obj_z=self.obj_z,
-            beam_path=beam_path,
-            binned_data_path=binned_data_path,
-            sed_fit_result=sed_fit_result,
-            data_model=eff_data_model,
-            run_all=False,
-        ) as grism_fitter:
+        with self._stage_log_context():
+            eff_data_model = data_model if data_model is not None else self.data_model
+            with MultiRegionFit(
+                config=self.config,
+                obj_id=self.obj_id,
+                obj_z=self.obj_z,
+                beam_path=beam_path,
+                binned_data_path=binned_data_path,
+                sed_fit_result=sed_fit_result,
+                data_model=eff_data_model,
+                run_all=False,
+            ) as grism_fitter:
 
-            fit_kwargs = {**grism_fitter.grism_fit_kwargs, **kwargs}
+                fit_kwargs = {**grism_fitter.grism_fit_kwargs, **kwargs}
 
-            sampler_kwargs = {
-                "veldisp": fit_kwargs["veldisp"],
-                "seed": fit_kwargs["seed"],
-                "cpu_count": fit_kwargs["cpu_count"],
-                "cache_all_spectra": fit_kwargs["cache_spec"],
-            }
-            if fit_kwargs.get("spec_wavs") is not None:
-                sampler_kwargs["spec_wavs"] = np.asarray(fit_kwargs["spec_wavs"])
-            elif (
-                grism_fitter.data_model is not None
-                and grism_fitter.data_model.default_spec_wavs is not None
-            ):
-                sampler_kwargs["spec_wavs"] = grism_fitter.data_model.default_spec_wavs
+                sampler_kwargs = {
+                    "veldisp": fit_kwargs["veldisp"],
+                    "seed": fit_kwargs["seed"],
+                    "cpu_count": fit_kwargs["cpu_count"],
+                    "cache_all_spectra": fit_kwargs["cache_spec"],
+                }
+                if fit_kwargs.get("spec_wavs") is not None:
+                    sampler_kwargs["spec_wavs"] = np.asarray(fit_kwargs["spec_wavs"])
+                elif (
+                    grism_fitter.data_model is not None
+                    and grism_fitter.data_model.default_spec_wavs is not None
+                ):
+                    sampler_kwargs["spec_wavs"] = (
+                        grism_fitter.data_model.default_spec_wavs
+                    )
 
-            sampler_kwargs.update(
-                self.sed_fitter.sampler_kwargs_from_config(self.config)
-            )
+                sampler_kwargs.update(
+                    self.sed_fitter.sampler_kwargs_from_config(self.config)
+                )
 
-            sampler = self.sed_fitter.get_sampler(
-                fit_result=sed_fit_result,
-                region_ids=grism_fitter.regions_seg_ids,
-                **sampler_kwargs,
-            )
+                sampler = self.sed_fitter.get_sampler(
+                    fit_result=sed_fit_result,
+                    region_ids=grism_fitter.regions_seg_ids,
+                    **sampler_kwargs,
+                )
 
-            return grism_fitter.fit_at_z(
-                self.obj_z,
-                template_sampler=sampler,
-                **fit_kwargs,
-            )
+                return grism_fitter.fit_at_z(
+                    self.obj_z,
+                    template_sampler=sampler,
+                    **fit_kwargs,
+                )
 
     def run_all(self) -> Path:
         """
@@ -210,13 +251,14 @@ class MultiRegionManager:
             The path to the self-contained HDF5 fit archive produced by
             Stage 3.
         """
-        beam_path, binned_data_path = self.run_alignment()
-        sed_fit_result = self.run_sed_fit(binned_data_path=binned_data_path)
-        return self.run_grism_fit(
-            beam_path=beam_path,
-            binned_data_path=binned_data_path,
-            sed_fit_result=sed_fit_result,
-        )
+        with self._stage_log_context():
+            beam_path, binned_data_path = self.run_alignment()
+            sed_fit_result = self.run_sed_fit(binned_data_path=binned_data_path)
+            return self.run_grism_fit(
+                beam_path=beam_path,
+                binned_data_path=binned_data_path,
+                sed_fit_result=sed_fit_result,
+            )
 
 
 if __name__ == "__main__":
