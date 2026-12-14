@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import io
-import multiprocessing
 import os
+from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
 from time import time
@@ -23,6 +23,7 @@ from numpy.typing import ArrayLike, NDArray
 from tqdm import tqdm
 
 from wfss_tools.backends.base import LineModelData, SpectralDataModel
+from wfss_tools.config import WFSSConfig, load_config, resolve_n_cores, resolve_paths
 from wfss_tools.fitting.nnls import _solve_nnls
 from wfss_tools.samplers.base import TemplateSampler
 from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
@@ -49,16 +50,14 @@ def _resolve_cpu_count(cpu_count: int) -> int:
     ----------
     cpu_count : int
         Requested number of CPUs. Values less than ``0`` resolve to
-        `multiprocessing.cpu_count()`.
+        the available process CPU affinity count.
 
     Returns
     -------
     int
         A positive integer CPU count (at least ``1``).
     """
-    if cpu_count < 0:
-        return multiprocessing.cpu_count()
-    return max(1, int(cpu_count))
+    return resolve_n_cores(cpu_count)
 
 
 def _safe_invert(
@@ -212,8 +211,7 @@ class MultiRegionFit:
         self.beam_path: Path | None = (
             Path(beam_path)
             if beam_path is not None
-            else self.out_dir
-            / "binned_data"
+            else self.binned_data_dir
             / f"{self.field_name}_{self.obj_id:0>5}.beams.fits"
         )
         self.binned_data_path: Path | None = (
@@ -251,88 +249,79 @@ class MultiRegionFit:
     # Configuration & input loading
     # ---------------------------------------------------------------------
 
-    def import_config(self, config: dict | PathLike) -> None:
+    def import_config(self, config: WFSSConfig | Mapping | PathLike) -> None:
         """
-        Parse a configuration file and set class attributes accordingly.
+        Parse and normalise a configuration file, setting class attributes.
 
         Parameters
         ----------
-        config : dict or PathLike
-            Either a dictionary, or the TOML-formatted configuration file
-            containing the parameters to use for the fit.
+        config : WFSSConfig, Mapping, or PathLike
+            A `~wfss_tools.config.WFSSConfig`, mapping, or TOML-formatted
+            configuration file containing the parameters to use for the
+            grism fit.
         """
-
-        if isinstance(config, dict):
-            cfg = config
-        elif isinstance(config, (PathLike, str)):
-            import tomllib
-
-            with open(config, "rb") as f:
-                cfg = tomllib.load(f)
-        else:
-            raise TypeError("Cannot import config; expected dict or PathLike.")
+        cfg = load_config(config)
+        paths = resolve_paths(cfg)
 
         self.config = cfg
-        self.root_dir = Path(cfg.get("files", {}).get("root_dir", "/"))
-        self.out_dir = self.root_dir / cfg.get("files", {}).get("out_dir", ".")
+        self.root_dir = paths["root_dir"]
+        self.out_dir = paths["out_dir"]
         self.out_dir.mkdir(exist_ok=True, parents=True)
+        self.binned_data_dir = paths["binned_data_dir"]
+        self.multiregion_dir = paths["multiregion_dir"]
 
-        grism_cfg = cfg.get("grism", {})
-        self.field_name = grism_cfg.get("field_name", "")
+        self.field_name = cfg.workflow.field_name
+
+        fit_cfg = cfg.fitting
+        nnls_cfg = fit_cfg.nnls
+        sampler_cfg = cfg.sampler
 
         self.grism_fit_kwargs: dict[str, Any] = {
-            "fit_background": grism_cfg.get("fit_background", True),
-            "poly_order": grism_cfg.get("poly_order", 0),
-            "n_samples": grism_cfg.get("n_region_samples", 3),
-            "n_iters": grism_cfg.get("n_iters", 10),
-            "bad_pa_threshold": grism_cfg.get("bad_pa_threshold", None),
-            "spec_wavs": grism_cfg.get("spec_wavs", None),
-            "veldisp": grism_cfg.get("veldisp", 50.0),
-            "out_dir": grism_cfg.get("out_dir", "multiregion"),
-            "temp_dir": grism_cfg.get("temp_dir", None),
-            "memmap": grism_cfg.get("memmap", False),
-            "cpu_count": grism_cfg.get("cpu_count", -1),
-            "nnls_threads": grism_cfg.get("nnls_threads", None),
-            "overwrite": grism_cfg.get("overwrite", False),
-            "use_lines": grism_cfg.get("use_lines", CLOUDY_LINE_MAP),
-            "save_lines": grism_cfg.get("save_lines", True),
-            "save_stacks": grism_cfg.get("save_stacks", True),
-            "pline": grism_cfg.get("pline", None),
-            "seed": grism_cfg.get("seed", 2744),
-            "nnls_method": grism_cfg.get("nnls_method", "adelie"),
-            "nnls_iters": grism_cfg.get("nnls_iters", 100),
-            "nnls_tol": grism_cfg.get("nnls_tol", 1e-4),
-            "gram_polish": grism_cfg.get("gram_polish", True),
-            "n_shifted": grism_cfg.get("n_shifted", 2),
-            "n_shifted_samples": grism_cfg.get("n_shifted_samples", 1),
-            "cache_spec": grism_cfg.get("cache_spec", False),
-            "checkpoint_interval": grism_cfg.get("checkpoint_interval", 1),
+            "fit_background": fit_cfg.fit_background,
+            "poly_order": fit_cfg.poly_order,
+            "n_samples": fit_cfg.n_region_samples,
+            "n_iters": fit_cfg.n_iters,
+            "bad_pa_threshold": None,
+            "spec_wavs": sampler_cfg.spec_wavs,
+            "veldisp": sampler_cfg.veldisp,
+            "out_dir": None,
+            "temp_dir": paths["temp_dir"],
+            "memmap": fit_cfg.memmap,
+            "cpu_count": fit_cfg.n_cores,
+            "nnls_threads": nnls_cfg.threads,
+            "overwrite": fit_cfg.overwrite,
+            "use_lines": (
+                fit_cfg.use_lines if fit_cfg.use_lines is not None else CLOUDY_LINE_MAP
+            ),
+            "save_lines": fit_cfg.save_lines,
+            "save_stacks": fit_cfg.save_stacks,
+            "pline": None,
+            "seed": fit_cfg.seed,
+            "nnls_method": nnls_cfg.method,
+            "nnls_iters": nnls_cfg.iters,
+            "nnls_tol": nnls_cfg.tol,
+            "gram_polish": nnls_cfg.gram_polish,
+            "n_shifted": fit_cfg.n_shifted,
+            "n_shifted_samples": fit_cfg.n_shifted_samples,
+            "cache_spec": sampler_cfg.cache_all_spectra,
+            "checkpoint_interval": fit_cfg.checkpoint_interval,
         }
 
     def _build_default_data_model(self) -> SpectralDataModel:
         """
         Construct the default `SpectralDataModel` backend from a config.
 
-        Selects the backend from ``config["backend"]["type"]`` or
-        ``config["grism"]["backend"]`` (defaulting to
-        ``"grizli_multibeam"`` for now, to be revisited once the RomanWFI
-        backend and disperser model are implemented).
+        Selects the backend from ``config.backend.type``
+        (defaulting to ``"grizli_multibeam"``).
 
         Returns
         -------
         SpectralDataModel
             An initialised observational data backend.
         """
-        extra_cfg: dict[str, Any] = {}
-        if self.grism_fit_kwargs.get("bad_pa_threshold") is not None:
-            extra_cfg["bad_pa_threshold"] = self.grism_fit_kwargs["bad_pa_threshold"]
-        if self.grism_fit_kwargs.get("pline") is not None:
-            extra_cfg["pline"] = self.grism_fit_kwargs["pline"]
-
         return SpectralDataModel.from_config(
             self.config,
             beam_path=self.beam_path,
-            **extra_cfg,
         )
 
     def load_inputs(
@@ -753,7 +742,7 @@ class MultiRegionFit:
         poly_order: int = 0,
         n_samples: int = 3,
         n_iters: int = 10,
-        bad_pa_threshold: float | None = 1.6,
+        bad_pa_threshold: float | None = None,
         spec_wavs: ArrayLike | None = None,
         veldisp: float = 50.0,
         out_dir: PathLike | None = None,
@@ -801,8 +790,9 @@ class MultiRegionFit:
             The number of iterations to perform when fitting, by default
             ``10``.
         bad_pa_threshold : float, optional
-            The threshold for identifying bad PAs before fitting. By
-            default ``1.6``; if ``None``, all beams will be used.
+            Optional override for the backend bad-PA rejection threshold.
+            If ``None`` (default), uses
+            ``self.data_model.bad_pa_threshold``.
         spec_wavs : array_like of float, shape (n_wavs,), optional
             The wavelength sampling to use when generating the template
             spectra from the posterior distributions. The default value
@@ -841,8 +831,8 @@ class MultiRegionFit:
             output format. By default ``True``.
         save_stacks : bool, optional
             Save the stacked beams, full models, and continuum models. The
-            output format differs from `grizli` in that these stacks are not
-            drizzled to account for subpixel shifts, nor are they
+            output format differs from `grizli` in that these stacks are
+            not drizzled to account for subpixel shifts, nor are they
             rectified. By default ``True``.
             TODO: implement the rectification in the grizli backend.
         pline : dict, optional
@@ -936,11 +926,15 @@ class MultiRegionFit:
         if memmap:
             self.temp_dir.mkdir(exist_ok=True, parents=True)
 
-        multireg_out_dir = (
-            self.out_dir / "multiregion"
-            if not out_dir
-            else self.out_dir / Path(out_dir)
-        )
+        if not out_dir:
+            multireg_out_dir = getattr(
+                self, "multiregion_dir", self.out_dir / "multiregion"
+            )
+        else:
+            out_path = Path(out_dir)
+            multireg_out_dir = (
+                out_path if out_path.is_absolute() else self.out_dir / out_path
+            )
         multireg_out_dir.mkdir(exist_ok=True, parents=True)
         self.multireg_out_dir = multireg_out_dir
 
@@ -1382,7 +1376,11 @@ class MultiRegionFit:
             )
 
         if filepath is None:
-            out_dir = getattr(self, "multireg_out_dir", self.out_dir / "multiregion")
+            out_dir = getattr(
+                self,
+                "multireg_out_dir",
+                getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
+            )
             out_dir.mkdir(exist_ok=True, parents=True)
             filepath = out_dir / f"regions_{self.obj_id:05d}_z_{self.obj_z}_fit.hdf5"
         else:
@@ -1598,7 +1596,11 @@ class MultiRegionFit:
         target_dir = (
             Path(out_dir)
             if out_dir is not None
-            else getattr(self, "multireg_out_dir", self.out_dir / "multiregion")
+            else getattr(
+                self,
+                "multireg_out_dir",
+                getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
+            )
         )
         target_dir.mkdir(exist_ok=True, parents=True)
         out_path = target_dir / (
@@ -1687,7 +1689,11 @@ class MultiRegionFit:
         target_dir = (
             Path(out_dir)
             if out_dir is not None
-            else getattr(self, "multireg_out_dir", self.out_dir / "multiregion")
+            else getattr(
+                self,
+                "multireg_out_dir",
+                getattr(self, "multiregion_dir", self.out_dir / "multiregion"),
+            )
         )
         target_dir.mkdir(exist_ok=True, parents=True)
 

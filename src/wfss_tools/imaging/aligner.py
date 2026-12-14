@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING
 from astropy.io import fits
 from numpy.typing import ArrayLike
 
+from wfss_tools.config import WFSSConfig, load_config, resolve_paths
 from wfss_tools.imaging.binning import bin_and_save
 from wfss_tools.imaging.reproject import align_direct_images
 from wfss_tools.utils import recursive_merge
@@ -153,60 +155,59 @@ class BeamAligner:
 
         self.obj_id = obj_id
 
-        if config is not None:
-            config = self.import_config(config)
-        else:
-            config = {}
+        cfg = load_config(config)
+        imaging_cfg = cfg.imaging
 
-        config_files = config.get("files", {})
-        config_grism = config.get("grism", {})
-        config_sed = config.get("SED", {})
-        config_align = config.get("alignment", {})
-
-        self.root_dir = Path(args.get("root_dir", config_files.get("root_dir", ".")))
-        self.out_dir = self.root_dir / args.get(
-            "out_dir", config_files.get("out_dir", ".")
+        paths = resolve_paths(
+            cfg,
+            root_dir=args.get("root_dir"),
+            out_dir=args.get("out_dir"),
+            extractions_dir=args.get("extractions_dir"),
+            binned_data_dir=args.get("binned_data_dir"),
         )
+        self.root_dir = paths["root_dir"]
+        self.out_dir = paths["out_dir"]
         self.out_dir.mkdir(exist_ok=True, parents=True)
 
-        self.extractions_dir = self.root_dir / args.get(
-            "extractions_dir", config_files.get("extractions_dir", ".")
-        )
-
-        _binned_data_dir = args.get(
-            "binned_data_dir", config_files.get("binned_data_dir", "")
-        )
-        if not _binned_data_dir:
-            self.binned_data_dir = self.out_dir / "binned_data"
-        else:
-            self.binned_data_dir = self.root_dir / _binned_data_dir
+        self.extractions_dir = paths["extractions_dir"]
+        self.binned_data_dir = paths["binned_data_dir"]
         self.binned_data_dir.mkdir(exist_ok=True, parents=True)
 
-        _info_dict = args.get("info_dict", config_files.get("info_dict", ""))
-        if not _info_dict:
+        raw_info_dict = args.get("info_dict")
+        if isinstance(raw_info_dict, Mapping):
+            self.info_dict = self.import_info_dict(dict(raw_info_dict))
+        elif isinstance(raw_info_dict, (str, PathLike)):
+            self.info_dict = self.import_info_dict(raw_info_dict)
+        elif cfg.paths.info_dict:
+            self.info_dict = self.import_info_dict(cfg.paths.info_dict)
+        else:
             raise ValueError("`info_dict` is not present in the supplied config file.")
-        self.info_dict = self.import_info_dict(_info_dict)
 
-        self.field_name = args.get(
-            "field_name",
-            config_align.get("field_name", config_grism.get("field_name", "")),
-        )
+        self.field_name = args.get("field_name", cfg.workflow.field_name)
         if not self.field_name and self.data_model is None and self.ref_wcs is None:
             raise ValueError(
                 "`field_name` must be supplied either directly or in `config`."
             )
 
+        grizli_cfg = None
+        if cfg.backend.type == "grizli_multibeam":
+            try:
+                from wfss_tools.backends.grizli import GrizliBackendConfig
+            except ImportError:
+                grizli_cfg = None
+            else:
+                grizli_cfg = GrizliBackendConfig.from_dict(
+                    cfg.backend.plugin_dict("grizli_multibeam")
+                )
+
         self.use_stacks = args.get(
             "use_stacks",
-            config_align.get("use_stacks", config_grism.get("use_stacks", True)),
+            grizli_cfg.use_stacks if grizli_cfg is not None else True,
         )
 
-        cfg_stack_kwargs = recursive_merge(
-            config_grism.get("stack_beam_kwargs", {}),
-            config_align.get("stack_beam_kwargs", {}),
-        )
         self.stack_beam_kwargs = recursive_merge(
-            cfg_stack_kwargs, args.get("stack_beam_kwargs", {})
+            grizli_cfg.stack_beam_kwargs if grizli_cfg is not None else {},
+            args.get("stack_beam_kwargs", {}),
         )
 
         default_multib_kwargs = {
@@ -217,41 +218,39 @@ class BeamAligner:
             "fcontam": 0.2,
             "group_name": self.field_name,
         }
-        cfg_multib_kwargs = recursive_merge(
-            config_grism.get("multibeam_kwargs", {}),
-            config_align.get("multibeam_kwargs", {}),
-        )
         self.multibeam_kwargs = recursive_merge(
             default_multib_kwargs,
-            recursive_merge(cfg_multib_kwargs, args.get("multibeam_kwargs", {})),
+            recursive_merge(
+                grizli_cfg.multibeam_kwargs if grizli_cfg is not None else {},
+                args.get("multibeam_kwargs", {}),
+            ),
         )
 
         default_binning_kwargs = {
-            "bin_scheme": config_align.get(
-                "bin_scheme", config_sed.get("bin_scheme", "colour")
-            ),
-            "target_sn": config_align.get("target_sn", config_sed.get("target_sn", 10)),
-            "bin_diameter": config_align.get(
-                "bin_diameter", config_sed.get("bin_diameter", 3)
-            ),
-            "sn_filter": config_align.get("sn_filter", config_sed.get("sn_filter")),
-            **config_sed.get("bin_kwargs", {}),
-            **config_align.get("bin_kwargs", {}),
+            "bin_scheme": imaging_cfg.bin_scheme,
+            "target_sn": imaging_cfg.target_sn,
+            "bin_diameter": imaging_cfg.bin_diameter,
+            "sn_filter": imaging_cfg.sn_filter or None,
+            **imaging_cfg.bin_kwargs,
         }
         self.binning_kwargs = recursive_merge(
             default_binning_kwargs, args.get("binning_kwargs", {})
         )
-        if self.binning_kwargs.get("sn_filter") is None:
+        if not self.binning_kwargs.get("sn_filter"):
             raise ValueError(
                 "`sn_filter` must be specified in `binning_kwargs` or `config`."
             )
 
         self.reproject_method = args.get(
-            "reproject_method", config_align.get("reproject_method", "exact")
+            "reproject_method", imaging_cfg.reproject_method
         )
         self.subpixel_sampling = args.get(
-            "subpixel_sampling", config_align.get("subpixel_sampling", 5)
+            "subpixel_sampling", imaging_cfg.subpixel_sampling
         )
+        self.bounding_cutout_kwargs = dict(imaging_cfg.bounding_cutout_kwargs)
+        self.overwrite_beams = bool(imaging_cfg.overwrite_beams)
+        self.overwrite_images = bool(imaging_cfg.overwrite_images)
+        self.overwrite_bins = bool(imaging_cfg.overwrite_bins)
 
         # Blank parameters until first run
         self.beam_path = None
@@ -263,33 +262,23 @@ class BeamAligner:
 
         return
 
-    def import_config(self, config: dict | PathLike) -> dict:
+    def import_config(self, config: WFSSConfig | Mapping | PathLike) -> WFSSConfig:
         """
-        Load a configuration file.
+        Load and normalise a configuration file, mapping, or dataclass.
 
         Parameters
         ----------
-        config : dict | PathLike
-            Either a dictionary, or the TOML-formatted configuration file
-            containing the parameters to use for alignment and binning.
+        config : WFSSConfig | Mapping | PathLike
+            A `~wfss_tools.config.WFSSConfig`, mapping, or TOML-formatted
+            configuration file containing the parameters to use for
+            alignment and binning.
 
         Returns
         -------
-        dict
-            The parsed configuration dictionary.
+        WFSSConfig
+            The normalised configuration dataclass.
         """
-
-        if isinstance(config, dict):
-            pass
-        elif isinstance(config, PathLike) or isinstance(config, str):
-            import tomllib
-
-            with open(config, "rb") as f:
-                config = tomllib.load(f)
-        else:
-            raise TypeError("Cannot import config.")
-
-        return config
+        return load_config(config)
 
     def import_info_dict(self, info_dict: dict | PathLike) -> dict:
         """
@@ -495,10 +484,14 @@ class BeamAligner:
         eff_shape = ref_shape if ref_shape is not None else self.ref_shape
         eff_dm = data_model if data_model is not None else self.data_model
 
+        eff_bounding = recursive_merge(
+            self.bounding_cutout_kwargs, bounding_cutout_kwargs or {}
+        )
+
         align_kwargs = dict(
             info_dict=self.info_dict,
             out_dir=self.binned_data_dir / f"{self.obj_id:0>5}",
-            bounding_cutout_kwargs=bounding_cutout_kwargs,
+            bounding_cutout_kwargs=eff_bounding or None,
             overwrite=overwrite,
             reproject_method=(
                 self.reproject_method if reproject_method is None else reproject_method
@@ -649,9 +642,9 @@ class BeamAligner:
         self,
         beams_path: PathLike | ArrayLike | None = None,
         bounding_cutout_kwargs: dict | None = None,
-        overwrite_beams: bool = False,
-        overwrite_images: bool = False,
-        overwrite_bins: bool = False,
+        overwrite_beams: bool | None = None,
+        overwrite_images: bool | None = None,
+        overwrite_bins: bool | None = None,
     ) -> tuple[Path | None, Path]:
         """
         Run the full beam stacking, image alignment, and spatial binning workflow.
@@ -665,15 +658,15 @@ class BeamAligner:
         bounding_cutout_kwargs : dict | None, optional
             Any additional parameters to pass through to
             `~wfss_tools.imaging.reproject.get_bounding_cutout_slice`.
-        overwrite_beams : bool, optional
+        overwrite_beams : bool | None, optional
             If ``True``, overwrite any existing aligned/stacked beams
-            file. By default ``False``.
-        overwrite_images : bool, optional
+            file. If ``None`` (default), uses ``self.overwrite_beams``.
+        overwrite_images : bool | None, optional
             If ``True``, overwrite any existing realigned filter images.
-            By default ``False``.
-        overwrite_bins : bool, optional
+            If ``None`` (default), uses ``self.overwrite_images``.
+        overwrite_bins : bool | None, optional
             If ``True``, overwrite any existing binned photometry FITS
-            file. By default ``False``.
+            file. If ``None`` (default), uses ``self.overwrite_bins``.
 
         Returns
         -------
@@ -686,33 +679,43 @@ class BeamAligner:
             both the segmentation map and the binned photometric
             catalogue.
         """
+        eff_overwrite_beams = (
+            self.overwrite_beams if overwrite_beams is None else overwrite_beams
+        )
+        eff_overwrite_images = (
+            self.overwrite_images if overwrite_images is None else overwrite_images
+        )
+        eff_overwrite_bins = (
+            self.overwrite_bins if overwrite_bins is None else overwrite_bins
+        )
+
         if self.data_model is not None or (
             self.ref_wcs is not None and self.ref_shape is not None
         ):
             aligned_info_dict = self.align_images(
                 bounding_cutout_kwargs=bounding_cutout_kwargs,
-                overwrite=overwrite_images,
+                overwrite=eff_overwrite_images,
             )
             binned_data_path = self.bin_photometry(
                 aligned_info_dict=aligned_info_dict,
-                overwrite=overwrite_bins,
+                overwrite=eff_overwrite_bins,
             )
             beam_ref = getattr(self.data_model, "beam_path", self.beam_path)
             return Path(beam_ref) if beam_ref is not None else None, binned_data_path
 
         new_beam_loc, multib = self.prepare_beams(
             beams_path=beams_path,
-            overwrite=overwrite_beams,
+            overwrite=eff_overwrite_beams,
         )
         aligned_info_dict = self.align_images(
             multib=multib,
             bounding_cutout_kwargs=bounding_cutout_kwargs,
-            overwrite=overwrite_images,
+            overwrite=eff_overwrite_images,
         )
         binned_data_path = self.bin_photometry(
             aligned_info_dict=aligned_info_dict,
             beam_path=new_beam_loc,
-            overwrite=overwrite_bins,
+            overwrite=eff_overwrite_bins,
         )
 
         return new_beam_loc, binned_data_path
