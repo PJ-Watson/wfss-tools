@@ -9,9 +9,9 @@ from grizli.multifit import MultiBeam
 from numpy.typing import ArrayLike
 from tqdm import tqdm
 
-from wfss_tools.grism.utils import shift_and_accumulate_2d
+from wfss_tools.grism.utils import gen_stpsf, shift_and_accumulate_2d
 
-__all__ = ["cluster_beams_centres", "gen_stacked_beams"]
+__all__ = ["cluster_beams_centres", "gen_stacked_beams", "gen_psf"]
 
 
 def cluster_beams_centres(
@@ -379,3 +379,70 @@ def gen_stacked_beams(
         min_sens=mb.min_sens,
         mask_resid=mb.mask_resid,
     )
+
+
+def gen_psf(
+    multibeam: MultiBeam,
+    bounding_cutout_kwargs: dict | None = None,
+    reproject_method: str = "exact",
+    subpixel_sampling: int = 5,
+    **stpsf_kwargs,
+) -> dict:
+    """
+    Generate a PSF aligned with the direct image in extracted beams.
+
+    Wraps :func:`wfss_tools.grism.utils.gen_stpsf` for backward
+    compatibility with `grizli.multifit.MultiBeam` objects, matching the
+    rotation of the direct imaging via ``"PA_APER"`` and reprojecting onto
+    the direct image WCS of each unique grism and filter combination.
+
+    Parameters
+    ----------
+    multibeam : MultiBeam
+        The grizli-extracted multiple beams object.
+    bounding_cutout_kwargs : dict, optional
+        Keyword arguments passed to `get_bounding_cutout_slice`.
+    reproject_method : str, optional
+        The function used for reprojecting the PSF onto the beam WCS.
+        Must be ``"exact"`` (`reproject.reproject_exact`) or ``"subpixel"``
+        (`wfss_tools.grism.utils.reproject_subpixel`). Default is
+        ``"exact"``.
+    subpixel_sampling : int, optional
+        Subpixel sampling factor used when ``reproject_method="subpixel"``.
+        Default is ``5``.
+    **stpsf_kwargs : dict
+        Additional keyword arguments forwarded to
+        :func:`wfss_tools.grism.utils.gen_stpsf`.
+
+    Returns
+    -------
+    dict
+        A dictionary keyed by each unique grism and filter combination, with
+        values containing the reprojected ``float32`` PSF arrays.
+    """
+    psf_aligned_images = {}
+
+    for beam_cutout in multibeam.beams:
+        beam_name = f"{beam_cutout.grism.pupil}-{beam_cutout.grism.filter}"
+        if beam_name not in psf_aligned_images:
+            header = beam_cutout.direct.header
+            call_kwargs = {
+                "ra": multibeam.ra,
+                "dec": multibeam.dec,
+                "metadata": header,
+                **stpsf_kwargs,
+            }
+            pupil = header.get("PUPIL")
+            if pupil is not None and not str(pupil).upper().startswith("CLEAR"):
+                call_kwargs.setdefault("filter_name", pupil)
+
+            psf_aligned_images[beam_name] = gen_stpsf(
+                ref_wcs=beam_cutout.direct.wcs,
+                ref_shape=beam_cutout.direct.sh,
+                bounding_cutout_kwargs=bounding_cutout_kwargs,
+                reproject_method=reproject_method,
+                subpixel_sampling=subpixel_sampling,
+                **call_kwargs,
+            )
+
+    return psf_aligned_images

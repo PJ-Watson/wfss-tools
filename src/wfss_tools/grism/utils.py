@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import datetime
 import importlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from os import PathLike
 from pathlib import Path
@@ -20,21 +20,22 @@ from astropy.wcs import WCS
 from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
+from wfss_tools.utils import parse_filter_from_header
+
 if TYPE_CHECKING:
     from grizli.model import BeamCutout
-    from grizli.multifit import MultiBeam
 
     from wfss_tools.grism.backends.base import SpectralDataModel
 
 __all__ = [
-    "gen_stacked_beams",
     "align_direct_images",
-    "gen_psf",
+    "gen_stpsf",
 ]
 
 _LAZY_GRIZLI_EXPORTS: dict[str, str] = {
     "cluster_beams_centres": "wfss_tools.grism.backends.grizli_utils",
     "gen_stacked_beams": "wfss_tools.grism.backends.grizli_utils",
+    "gen_psf": "wfss_tools.grism.backends.grizli_utils",
 }
 
 
@@ -654,42 +655,159 @@ def align_direct_images(
     return new_info_dict
 
 
-def gen_psf(
-    multibeam: MultiBeam,
+def _meta_get(meta: Mapping[str, Any] | fits.Header, *keys: str) -> Any:
+    """Return the first non-None value matching any candidate key in `meta`."""
+    for key in keys:
+        for candidate in (key, key.lower(), key.upper()):
+            if candidate in meta and meta[candidate] is not None:
+                return meta[candidate]
+    return None
+
+
+def gen_stpsf(
+    ref_wcs: WCS,
+    ref_shape: tuple[int, int],
+    instrument: str | None = None,
+    filter_name: str | None = None,
+    ra: float | None = None,
+    dec: float | None = None,
+    pa_aper: float | None = None,
+    date_obs: str | astropy.time.Time | None = None,
+    aperture_name: str | None = None,
+    detector: str | None = None,
+    detector_position: tuple[float, float] | None = None,
+    metadata: Mapping[str, Any] | fits.Header | None = None,
+    fov_pixels: int | None = None,
     bounding_cutout_kwargs: dict | None = None,
     reproject_method: str = "exact",
     subpixel_sampling: int = 5,
-) -> dict:
+    calc_psf_kwargs: dict | None = None,
+) -> NDArray[np.float32]:
     """
-    Generate a PSF aligned with the direct image in extracted beams.
+    Generate a PSF model with ``stpsf`` aligned to a reference WCS.
 
-    The PSF matches the rotation of the direct imaging using the
-    ``"PA_APER"`` header keyword, and is reprojected onto the direct image
-    WCS of each unique grism and filter combination.
+    Supports both JWST instruments (via ``stpsf.instrument``) and Roman WFI
+    (via ``stpsf.roman.WFI``). Observing metadata may be passed directly as
+    keyword arguments or extracted from a header or mapping passed via
+    ``metadata``.
 
     Parameters
     ----------
-    multibeam : MultiBeam
-        The grizli-extracted multiple beams object.
+    ref_wcs : astropy.wcs.WCS
+        The target celestial WCS onto which the generated PSF is
+        reprojected.
+    ref_shape : tuple[int, int]
+        The ``(ny, nx)`` pixel shape of the reference output image.
+    instrument : str, optional
+        Instrument name (e.g. ``"NIRISS"``, ``"NIRCAM"``, ``"MIRI"``,
+        ``"WFI"``). If ``None``, inferred from ``metadata``.
+    filter_name : str, optional
+        Filter or optical element name passed to ``stpsf``. If ``None``,
+        inferred from ``metadata``.
+    ra : float, optional
+        Right ascension of the PSF centre in degrees. If ``None``, inferred
+        from ``metadata`` or ``ref_wcs.wcs.crval[0]``.
+    dec : float, optional
+        Declination of the PSF centre in degrees. If ``None``, inferred
+        from ``metadata`` or ``ref_wcs.wcs.crval[1]``.
+    pa_aper : float, optional
+        Aperture position angle in degrees East of North. If ``None``,
+        inferred from ``metadata`` (``"PA_APER"``), defaulting to ``0.0``.
+    date_obs : str or astropy.time.Time, optional
+        Observation timestamp used to load time-dependent JWST OPDs. If
+        ``None``, inferred from ``metadata`` (``"DATE-BEG"`` or
+        ``"DATE-OBS"``).
+    aperture_name : str, optional
+        JWST aperture name passed to
+        ``inst.set_position_from_aperture_name``. Defaults to ``"NIS_CEN"``
+        when ``instrument`` is ``"NIRISS"`` and neither ``aperture_name``
+        nor ``metadata["APERNAME"]`` is set.
+    detector : str, optional
+        Detector name (primarily used for Roman ``WFI``, where ``"SCAxx"``
+        is mapped to ``"WFIxx"``). If ``None``, inferred from ``metadata``.
+    detector_position : tuple[float, float], optional
+        ``(x, y)`` detector pixel position for field-dependent PSFs. If
+        ``None``, inferred from ``metadata``.
+    metadata : Mapping[str, Any] or astropy.io.fits.Header, optional
+        FITS header or dictionary supplying fallback instrument and
+        observing parameters when explicit keyword arguments are ``None``.
+    fov_pixels : int, optional
+        Field of view size in detector pixels passed to ``inst.calc_psf``.
+        If ``None``, derived from ``ref_wcs`` or ``ref_shape``.
     bounding_cutout_kwargs : dict, optional
-        Keyword arguments to pass through to `get_bounding_cutout_slice`,
-        by default ``None``.
+        Keyword arguments forwarded to `get_bounding_cutout_slice`.
     reproject_method : str, optional
-        The function to use for reprojecting the PSF to the same WCS as
-        the beam. Must be one of ``"exact"`` (`reproject.reproject_exact`)
-        or ``"subpixel"`` (`wfss_tools.grism.utils.reproject_subpixel`).
-        By default, ``"exact"``.
+        Method for reprojecting the PSF onto ``ref_wcs``. Must be
+        ``"exact"`` (`reproject.reproject_exact`) or ``"subpixel"``
+        (`wfss_tools.grism.utils.reproject_subpixel`). Default is
+        ``"exact"``.
     subpixel_sampling : int, optional
-        The subpixel sampling factor to use for reprojection. Only used if
-        ``reproject_method="subpixel"``. By default ``5``.
+        Subpixel oversampling factor used when
+        ``reproject_method="subpixel"``. Default is ``5``.
+    calc_psf_kwargs : dict, optional
+        Additional keyword arguments forwarded to ``inst.calc_psf``.
 
     Returns
     -------
-    dict
-        A dictionary with keys corresponding to each unique grism and filter
-        combination, and values of the reprojected PSF image.
+    numpy.ndarray
+        Reprojected ``float32`` PSF array with shape ``ref_shape``.
     """
-    import stpsf
+    try:
+        import stpsf
+    except ImportError as exc:
+        raise ImportError(
+            "`stpsf` is required for `gen_stpsf()`. "
+            "Install it with `pip install wfss-tools[psf]`."
+        ) from exc
+
+    meta: Mapping[str, Any] | fits.Header = metadata if metadata is not None else {}
+
+    inst_val = (
+        instrument
+        if instrument is not None
+        else _meta_get(meta, "instrument", "INSTRUME")
+    )
+    if inst_val is None:
+        raise ValueError(
+            "An `instrument` name must be provided explicitly or via `metadata`."
+        )
+    inst_key = str(inst_val).strip().upper()
+    telescope = _meta_get(meta, "telescope", "TELESCOP")
+
+    if filter_name is not None:
+        filt = filter_name
+    elif isinstance(meta, fits.Header):
+        try:
+            filt = parse_filter_from_header(meta, filter_only=True)
+        except KeyError:
+            filt = None
+    else:
+        filt = _meta_get(
+            meta,
+            "filter_name",
+            "filter",
+            "FILTER",
+            "element",
+            "ELEMENT",
+            "optical_element",
+            "OPTICAL_ELEMENT",
+        )
+
+    if filt is not None and str(filt).strip().upper().startswith("CLEAR"):
+        pupil = _meta_get(meta, "pupil", "PUPIL")
+        if pupil is not None and not str(pupil).strip().upper().startswith("CLEAR"):
+            filt = str(pupil).strip().upper()
+
+    ra_val = ra if ra is not None else _meta_get(meta, "ra", "RA", "CRVAL1")
+    if ra_val is None:
+        ra_val = float(ref_wcs.wcs.crval[0])
+    dec_val = dec if dec is not None else _meta_get(meta, "dec", "DEC", "CRVAL2")
+    if dec_val is None:
+        dec_val = float(ref_wcs.wcs.crval[1])
+
+    pa_val = pa_aper if pa_aper is not None else _meta_get(meta, "pa_aper", "PA_APER")
+    if pa_val is None:
+        pa_val = 0.0
 
     if bounding_cutout_kwargs is None:
         bounding_cutout_kwargs = {}
@@ -712,70 +830,114 @@ def gen_psf(
                 "Must be one of 'exact' or 'subpixel'."
             )
 
-    psf_aligned_images = {}
-
-    for beam_cutout in multibeam.beams:
-        beam_name = f"{beam_cutout.grism.pupil}-{beam_cutout.grism.filter}"
-        if beam_name not in psf_aligned_images:
-            header = beam_cutout.direct.header
-            beam_wcs = beam_cutout.direct.wcs
-            beam_shape = beam_cutout.direct.sh
-            beam_area = beam_wcs.proj_plane_pixel_area().value
-
-            inst = stpsf.instrument(header["INSTRUME"])
-            inst.set_position_from_aperture_name("NIS_CEN")
-            inst.filter = header["PUPIL"]
-            dateobs = astropy.time.Time(header["DATE-BEG"])
+    is_roman = inst_key in {"WFI", "ROMAN_WFI"} or (
+        telescope is not None and str(telescope).strip().upper() == "ROMAN"
+    )
+    if is_roman:
+        inst = stpsf.roman.WFI()
+        if filt is not None:
+            inst.filter = filt
+        det = (
+            detector
+            if detector is not None
+            else _meta_get(meta, "detector", "DETECTOR")
+        )
+        if det is not None:
+            det_str = str(det).strip().upper()
+            if det_str.startswith("SCA"):
+                det_str = f"WFI{det_str[3:]}"
+            inst.detector = det_str
+    else:
+        inst = stpsf.instrument(inst_key)
+        aper = (
+            aperture_name
+            if aperture_name is not None
+            else _meta_get(meta, "aperture_name", "APERNAME")
+        )
+        if aper is None and inst_key == "NIRISS":
+            aper = "NIS_CEN"
+        if aper is not None:
+            inst.set_position_from_aperture_name(aper)
+        if filt is not None:
+            inst.filter = filt
+        obs_date = (
+            date_obs
+            if date_obs is not None
+            else _meta_get(meta, "date_obs", "DATE-BEG", "DATE-OBS")
+        )
+        if obs_date is not None:
+            if not isinstance(obs_date, astropy.time.Time):
+                obs_date = astropy.time.Time(obs_date)
             inst.load_wss_opd_by_date(
-                dateobs, verbose=False, plot=False, choice="closest"
-            )
-            psf = inst.calc_psf(
-                fov_pixels=np.nanmax(beam_wcs._naxis) * 2 + 1,
-            )
-            psf_data = psf["DET_DIST"].data
-            if psf_data.dtype not in [np.float32, np.dtype(">f4")]:
-                psf_data = psf_data.astype(np.float32)
-
-            psf_wcs = WCS(naxis=2)
-            psf_wcs.wcs.crpix = (np.asarray(psf_data.shape[::-1]) + 1) / 2
-            psf_wcs.wcs.crval = [multibeam.ra, multibeam.dec]
-            rotation_angle_rad = np.radians(header["PA_APER"] - 360)
-            psf_wcs.wcs.cd = (
-                np.array(
-                    [
-                        [np.cos(rotation_angle_rad), -np.sin(rotation_angle_rad)],
-                        [np.sin(rotation_angle_rad), np.cos(rotation_angle_rad)],
-                    ]
-                )
-                * (inst.pixelscale * u.arcsec).to(u.deg).value
-            )
-            psf_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-            psf_wcs.wcs.cunit = ["deg", "deg"]
-            psf_wcs.wcs.set()
-
-            sly, slx = get_bounding_cutout_slice(
-                out_wcs=beam_wcs,
-                out_shape=beam_shape,
-                in_wcs=psf_wcs,
-                in_shape=psf_data.shape,
-                **bounding_cutout_kwargs,
+                obs_date, verbose=False, plot=False, choice="closest"
             )
 
-            sub_wcs = psf_wcs.slice([sly, slx])
+    det_pos = (
+        detector_position
+        if detector_position is not None
+        else _meta_get(meta, "detector_position")
+    )
+    if det_pos is not None:
+        inst.detector_position = tuple(det_pos)
 
-            blotted = reproject_fn(
-                (psf_data[sly, slx], sub_wcs),
-                beam_wcs,
-                shape_out=beam_shape,
-                **reproject_kwargs,
-            )
+    if fov_pixels is None:
+        naxis = np.asarray(ref_wcs._naxis, dtype=int)
+        if np.all(naxis > 0):
+            fov_pixels = int(np.nanmax(naxis) * 2 + 1)
+        else:
+            fov_pixels = int(max(ref_shape) * 2 + 1)
 
-            if reproject_method == "exact":
-                blotted *= beam_area / (sub_wcs.proj_plane_pixel_area().value)
+    psf_kwargs = dict(calc_psf_kwargs or {})
+    psf_kwargs.setdefault("fov_pixels", fov_pixels)
+    psf = inst.calc_psf(**psf_kwargs)
 
-            # Replace non-overlapping NaN values with zero
-            blotted = np.nan_to_num(blotted, nan=0.0)
+    if "DET_DIST" in psf:
+        psf_data = psf["DET_DIST"].data
+    elif "DET_SAMP" in psf:
+        psf_data = psf["DET_SAMP"].data
+    else:
+        psf_data = psf[0].data
 
-            psf_aligned_images[beam_name] = blotted.astype(np.float32)
+    if psf_data.dtype not in [np.float32, np.dtype(">f4")]:
+        psf_data = psf_data.astype(np.float32)
 
-    return psf_aligned_images
+    psf_wcs = WCS(naxis=2)
+    psf_wcs.wcs.crpix = (np.asarray(psf_data.shape[::-1]) + 1) / 2
+    psf_wcs.wcs.crval = [float(ra_val), float(dec_val)]
+    rotation_angle_rad = np.radians(float(pa_val) - 360.0)
+    psf_wcs.wcs.cd = (
+        np.array(
+            [
+                [np.cos(rotation_angle_rad), -np.sin(rotation_angle_rad)],
+                [np.sin(rotation_angle_rad), np.cos(rotation_angle_rad)],
+            ]
+        )
+        * (inst.pixelscale * u.arcsec).to(u.deg).value
+    )
+    psf_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    psf_wcs.wcs.cunit = ["deg", "deg"]
+    psf_wcs.wcs.set()
+
+    sly, slx = get_bounding_cutout_slice(
+        out_wcs=ref_wcs,
+        out_shape=ref_shape,
+        in_wcs=psf_wcs,
+        in_shape=psf_data.shape,
+        **bounding_cutout_kwargs,
+    )
+
+    sub_wcs = psf_wcs.slice([sly, slx])
+
+    blotted = reproject_fn(
+        (psf_data[sly, slx], sub_wcs),
+        ref_wcs,
+        shape_out=ref_shape,
+        **reproject_kwargs,
+    )
+
+    if reproject_method == "exact":
+        ref_area = ref_wcs.proj_plane_pixel_area().value
+        blotted *= ref_area / (sub_wcs.proj_plane_pixel_area().value)
+
+    blotted = np.nan_to_num(blotted, nan=0.0)
+    return blotted.astype(np.float32)
