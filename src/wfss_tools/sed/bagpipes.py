@@ -10,7 +10,7 @@ from typing import Any, Callable, Self
 import numpy as np
 from astropy.table import Table
 from bagpipes_extended.pipeline import generate_fit_params, load_photom_bagpipes
-from bagpipes_extended.sed.atlas_fitter import AtlasFitter, temp_chdir
+from bagpipes_extended.sed.atlas_fitter import AtlasFitter
 from bagpipes_extended.sed.atlas_generator import AtlasGenerator
 from numpy.typing import ArrayLike
 
@@ -31,7 +31,12 @@ from wfss_tools.config import (
 )
 from wfss_tools.samplers.bagpipes import BagpipesSamplerConfig, BagpipesTemplateSampler
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
-from wfss_tools.utils import limit_threadpools
+from wfss_tools.utils import (
+    atomic_copy,
+    atomic_write_path,
+    file_lock,
+    limit_threadpools,
+)
 
 __all__ = ["BagpipesConfig", "Bagpipes2D"]
 
@@ -346,7 +351,7 @@ class Bagpipes2D(SEDFitter2D):
         self.out_dir = paths["out_dir"]
         self.out_dir.mkdir(exist_ok=True, parents=True)
 
-        self.pipes_dir = self.out_dir / "sed_fitting" / "pipes"
+        self.pipes_dir = (self.out_dir / "sed_fitting" / "pipes").resolve()
         self.pipes_dir.mkdir(exist_ok=True, parents=True)
 
         eff_atlas = args.get("atlas_dir") if "atlas_dir" in args else bp_cfg.atlas_dir
@@ -354,7 +359,7 @@ class Bagpipes2D(SEDFitter2D):
             self.pipes_dir / "atlases"
             if not eff_atlas
             else self.root_dir / Path(eff_atlas)
-        )
+        ).resolve()
         self.atlas_dir.mkdir(exist_ok=True, parents=True)
 
         # Blank parameters until first run
@@ -388,8 +393,6 @@ class Bagpipes2D(SEDFitter2D):
         that used by `cigale` (Boquien+19).
         """
 
-        import shutil
-
         default_filter_dir = (
             Path(wfss_tools.__file__).parent / "data" / "filter_throughputs"
         )
@@ -403,8 +406,10 @@ class Bagpipes2D(SEDFitter2D):
         # Create a list of the filters used in our data
         self.filter_list = []
         for name in filter_names:
-            new_loc = filter_dir / f"{name}.txt"
-            shutil.copy(default_filter_dir / f"{name}.txt", new_loc)
+            new_loc = atomic_copy(
+                default_filter_dir / f"{name}.txt",
+                filter_dir / f"{name}.txt",
+            )
             self.filter_list.append(str(new_loc))
 
         return self.filter_list
@@ -482,23 +487,25 @@ class Bagpipes2D(SEDFitter2D):
         self.atlas_path = self.atlas_dir / f"{self.atlas_name}.hdf5"
 
         if not self.atlas_path.is_file() or eff_remake:
+            lock_path = self.atlas_path.with_name(f".{self.atlas_path.name}.lock")
+            with file_lock(lock_path):
+                if not self.atlas_path.is_file() or eff_remake:
+                    with (
+                        limit_threadpools(eff_n_cores),
+                        AtlasGenerator(
+                            fit_instructions=self.fit_instructions,
+                            filt_list=self.filter_list,
+                            phot_units="ergscma",
+                        ) as atlas_gen,
+                    ):
+                        atlas_gen.gen_samples(
+                            n_samples=eff_n_samples,
+                            seed=self.seed,
+                            parallel=eff_n_cores,
+                        )
 
-            with (
-                limit_threadpools(eff_n_cores),
-                AtlasGenerator(
-                    fit_instructions=self.fit_instructions,
-                    filt_list=self.filter_list,
-                    phot_units="ergscma",
-                ) as atlas_gen,
-            ):
-
-                atlas_gen.gen_samples(
-                    n_samples=eff_n_samples,
-                    seed=self.seed,
-                    parallel=eff_n_cores,
-                )
-
-                atlas_gen.write_samples(filepath=self.atlas_path)
+                        with atomic_write_path(self.atlas_path) as tmp_atlas_path:
+                            atlas_gen.write_samples(filepath=tmp_atlas_path)
 
         return self.atlas_path
 
@@ -570,7 +577,7 @@ class Bagpipes2D(SEDFitter2D):
             the output catalogue and posterior directory.
         """
 
-        binned_path = Path(binned_data_path)
+        binned_path = Path(binned_data_path).resolve()
         self.run_name = (
             run_name if run_name is not None else f"{binned_path.stem}_SED_fit"
         )
@@ -590,46 +597,44 @@ class Bagpipes2D(SEDFitter2D):
 
         if (not catalogue_out_path.is_file()) or eff_overwrite:
 
-            with temp_chdir(self.pipes_dir):
+            if load_fn is None:
 
-                if load_fn is None:
-
-                    load_fn = partial(
-                        load_photom_bagpipes,
-                        phot_cat=binned_path,
-                        cat_hdu_index=binned_data_hdu,
-                    )
-
-                obs_table = Table.read(binned_path, hdu=binned_data_hdu)
-                cat_IDs = np.array(obs_table[id_colname])
-
-                assert (self.atlas_path is not None) and (self.atlas_path.is_file()), (
-                    "The model atlas has not been generated. Please run "
-                    "`Bagpipes2D.gen_atlas()` before attempting to fit observations."
+                load_fn = partial(
+                    load_photom_bagpipes,
+                    phot_cat=binned_path,
+                    cat_hdu_index=binned_data_hdu,
                 )
 
-                with (
-                    limit_threadpools(eff_n_cores),
-                    AtlasFitter(
-                        fit_instructions=eff_instructions,
-                        atlas_path=self.atlas_path,
-                        out_path=self.pipes_dir.parent,
-                        overwrite=eff_overwrite,
-                    ) as atlas_fitter,
-                ):
+            obs_table = Table.read(binned_path, hdu=binned_data_hdu)
+            cat_IDs = np.array(obs_table[id_colname])
 
-                    atlas_fitter.fit_catalogue(
-                        IDs=cat_IDs,
-                        load_data=load_fn,
-                        spectrum_exists=False,
-                        make_plots=False,
-                        cat_filt_list=self.filter_list,
-                        run=self.run_name,
-                        parallel=eff_n_cores,
-                        redshifts=self.obj_z if obj_z is None else obj_z,
-                        redshift_range=eff_z_range,
-                        n_posterior=self.n_posterior,
-                    )
+            assert (self.atlas_path is not None) and (self.atlas_path.is_file()), (
+                "The model atlas has not been generated. Please run "
+                "`Bagpipes2D.gen_atlas()` before attempting to fit observations."
+            )
+
+            with (
+                limit_threadpools(eff_n_cores),
+                AtlasFitter(
+                    fit_instructions=eff_instructions,
+                    atlas_path=self.atlas_path,
+                    out_path=self.pipes_dir.parent,
+                    overwrite=eff_overwrite,
+                ) as atlas_fitter,
+            ):
+
+                atlas_fitter.fit_catalogue(
+                    IDs=cat_IDs,
+                    load_data=load_fn,
+                    spectrum_exists=False,
+                    make_plots=False,
+                    cat_filt_list=self.filter_list,
+                    run=self.run_name,
+                    parallel=eff_n_cores,
+                    redshifts=self.obj_z if obj_z is None else obj_z,
+                    redshift_range=eff_z_range,
+                    n_posterior=self.n_posterior,
+                )
 
         self.sed_fit_cat_path = catalogue_out_path
         self.posterior_dir = posterior_out_dir

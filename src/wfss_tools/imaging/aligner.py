@@ -13,7 +13,7 @@ from numpy.typing import ArrayLike
 from wfss_tools.config import WFSSConfig, load_config, resolve_n_cores, resolve_paths
 from wfss_tools.imaging.binning import bin_and_save
 from wfss_tools.imaging.reproject import align_direct_images
-from wfss_tools.utils import recursive_merge
+from wfss_tools.utils import atomic_write_path, recursive_merge
 
 if TYPE_CHECKING:
     from astropy.wcs import WCS
@@ -429,7 +429,8 @@ class BeamAligner:
 
             # Write the realigned and (stacked?) beam to a file
             beam_hdul = multib.write_master_fits(get_hdu=True)
-            beam_hdul.writeto(new_beam_loc, overwrite=True)
+            with atomic_write_path(new_beam_loc) as tmp_beam_loc:
+                beam_hdul.writeto(tmp_beam_loc, overwrite=True)
 
         self.beam_path = new_beam_loc
 

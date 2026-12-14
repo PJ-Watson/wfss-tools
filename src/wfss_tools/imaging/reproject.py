@@ -19,7 +19,7 @@ from reproject.mosaicking import find_optimal_celestial_wcs
 from scipy import ndimage
 
 from wfss_tools.config import resolve_n_cores
-from wfss_tools.utils import limit_threadpools
+from wfss_tools.utils import atomic_write_path, limit_threadpools
 
 if TYPE_CHECKING:
     from grizli.model import BeamCutout
@@ -1204,7 +1204,8 @@ def align_direct_images(
                                 header=out_header,
                             )
                         )
-                        new_hdul.writeto(out_file, overwrite=overwrite)
+                        with atomic_write_path(out_file) as tmp_out_file:
+                            new_hdul.writeto(tmp_out_file, overwrite=True)
 
                 new_info_dict[k][img_type] = str(out_file)
 

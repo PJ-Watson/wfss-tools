@@ -30,6 +30,7 @@ from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
 from wfss_tools.sed.base import SEDFitResult
 from wfss_tools.utils import (
     LINE_UP,
+    atomic_write_path,
     dumps_numpy_json,
     float_dtype,
     limit_threadpools,
@@ -1041,9 +1042,10 @@ class MultiRegionFit:
             limit_threadpools(eff_nnls_threads, user_api="openmp"),
         ):
             if n_prev_iters < total_iters:
-                output_table.write(
-                    self.output_table_path, overwrite=True, format="ascii.ecsv"
-                )
+                with atomic_write_path(self.output_table_path) as tmp_table_path:
+                    output_table.write(
+                        tmp_table_path, overwrite=True, format="ascii.ecsv"
+                    )
                 iterations = np.arange(n_prev_iters, total_iters)
 
                 # Pass `verbose` parameter as 0, 1, 2:
@@ -1225,9 +1227,12 @@ class MultiRegionFit:
                         or (iteration - iterations[0] + 1) % checkpoint_interval == 0
                         or iteration == iterations[-1]
                     ):
-                        output_table.write(
-                            self.output_table_path, overwrite=True, format="ascii.ecsv"
-                        )
+                        with atomic_write_path(
+                            self.output_table_path
+                        ) as tmp_table_path:
+                            output_table.write(
+                                tmp_table_path, overwrite=True, format="ascii.ecsv"
+                            )
 
                     log_with_offset(
                         f"Iteration {iteration}: chi2={chi2:.3f}", curr_line=curr_line
@@ -1409,7 +1414,10 @@ class MultiRegionFit:
         phot_buf = io.StringIO()
         self.regions_phot_cat.write(phot_buf, format="ascii.ecsv")
 
-        with h5py.File(filepath, "w") as f:
+        with (
+            atomic_write_path(filepath) as tmp_filepath,
+            h5py.File(tmp_filepath, "w") as f,
+        ):
             grp_meta = f.create_group("meta")
             grp_meta.attrs["format_version"] = 2
             grp_meta.attrs["obj_id"] = int(self.obj_id)

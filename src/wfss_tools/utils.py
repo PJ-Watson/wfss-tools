@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import datetime
+import filecmp
 import json
 import os
+import shutil
+import threading
+import uuid
 from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
+from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -25,6 +35,9 @@ __all__ = [
     "log_with_offset",
     "limit_threadpools",
     "pin_worker_threads",
+    "atomic_write_path",
+    "atomic_copy",
+    "file_lock",
     "dumps_numpy_json",
     "loads_numpy_json",
     "LINE_UP",
@@ -39,6 +52,9 @@ THREAD_ENV_VARS: tuple[str, ...] = (
     "VECLIB_MAXIMUM_THREADS",
     "NUMEXPR_NUM_THREADS",
 )
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[Path, threading.Lock] = {}
 
 # Allow for environment variable override if necessary
 float_dtype = np.dtype(os.getenv("MULTIREGION_FLOAT_DTYPE", "f8")).type
@@ -499,3 +515,144 @@ def pin_worker_threads(
         current = lib.get_num_threads()
         if current is not None and current > eff_threads:
             lib.set_num_threads(eff_threads)
+
+
+def _preserve_suffix(path: Path) -> str:
+    """Return the compound compressed extension or final suffix of ``path``."""
+    suffixes = path.suffixes
+    if (
+        len(suffixes) >= 2
+        and suffixes[-1].lower() in {".gz", ".bz2", ".xz"}
+        and suffixes[-2].lower()
+        in {".fits", ".fit", ".fts", ".tar", ".ecsv", ".csv", ".txt"}
+    ):
+        return "".join(suffixes[-2:])
+    return path.suffix
+
+
+@contextmanager
+def atomic_write_path(
+    target: PathLike,
+    *,
+    suffix: str | None = None,
+) -> Iterator[Path]:
+    """
+    Yield a temporary path and atomically replace ``target`` on exit.
+
+    This creates ``target.parent`` if necessary and yields an unoccupied
+    unique temporary path in the same directory, so writers (such as
+    ``astropy``, ``h5py``, or ``shutil.copyfile``) can write using normal
+    permissions and overwrite semantics. On a clean exit, the temporary
+    file replaces ``target`` via `os.replace`; on an exception any
+    temporary file is unlinked and the exception is re-raised.
+
+    Parameters
+    ----------
+    target : PathLike
+        The final destination filepath to attempt to publish to atomically.
+    suffix : str or None, optional
+        Explicit filename suffix appended to the temporary path. If
+        ``None`` (default), preserves the final suffix (or compound
+        compressed suffix such as ``".fits.gz"``) of ``target``.
+
+    Yields
+    ------
+    Path
+        Unique temporary filepath in ``Path(target).parent`` to write to.
+    """
+    target_path = Path(target)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_suffix = suffix if suffix is not None else _preserve_suffix(target_path)
+    tmp_path = target_path.parent / (
+        f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp{eff_suffix}"
+    )
+    try:
+        yield tmp_path
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_copy(
+    src: PathLike,
+    dst: PathLike,
+    *,
+    skip_if_identical: bool = True,
+) -> Path:
+    """
+    Copy a file atomically, optionally skipping identical files.
+
+    Parameters
+    ----------
+    src : PathLike
+        Source filepath to copy from.
+    dst : PathLike
+        Destination filepath to populate atomically via
+        `atomic_write_path`.
+    skip_if_identical : bool, optional
+        If ``True`` (default) and ``dst`` already exists with identical
+        byte contents to ``src``, return ``Path(dst)`` without rewriting.
+
+    Returns
+    -------
+    Path
+        The resolved `~pathlib.Path` to ``dst``.
+    """
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if dst_path.exists() and src_path.resolve() == dst_path.resolve():
+        return dst_path
+
+    if skip_if_identical and dst_path.is_file():
+        try:
+            if src_path.stat().st_size == dst_path.stat().st_size and filecmp.cmp(
+                src_path, dst_path, shallow=False
+            ):
+                return dst_path
+        except OSError:
+            pass
+
+    with atomic_write_path(dst_path) as tmp_path:
+        shutil.copyfile(src_path, tmp_path)
+    return dst_path
+
+
+@contextmanager
+def file_lock(lock_path: PathLike) -> Iterator[None]:
+    """
+    Serialise concurrent threads and processes on a sidecar lock file.
+
+    Combines an in-process `threading.Lock` keyed by the resolved lock-file
+    path with an exclusive POSIX `fcntl.flock` lock (when `fcntl` is
+    available) so both multi-threaded and multi-process workers wait safely
+    on shared outputs without unlinking the lock inode.
+
+    Parameters
+    ----------
+    lock_path : PathLike
+        Path to the sidecar lock file (created alongside its parent
+        directory if absent).
+
+    Yields
+    ------
+    None
+        Control returns while the exclusive lock is held.
+    """
+    resolved = Path(lock_path).resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with _FILE_LOCKS_GUARD:
+        thread_lock = _FILE_LOCKS.get(resolved)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _FILE_LOCKS[resolved] = thread_lock
+
+    with thread_lock:
+        with open(resolved, "a+b") as lock_file:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import os
+import subprocess
+import tempfile
 from collections.abc import Callable, Mapping
 from os import PathLike
 from pathlib import Path
@@ -40,7 +41,11 @@ from wfss_tools.imaging.reproject import (
     reproject_image,
     reproject_subpixel,
 )
-from wfss_tools.utils import limit_threadpools, parse_filter_from_header
+from wfss_tools.utils import (
+    atomic_write_path,
+    limit_threadpools,
+    parse_filter_from_header,
+)
 
 __all__ = [
     "match_photutils",
@@ -143,9 +148,9 @@ def match_pypher(
     pixscale : float, optional
         The pixel scale of the input PSFs, by default 0.04.
     tmp_dir : PathLike | None, optional
-        The temporary directory to which the intermediate files will be
-        written. By default None, in which case the current working
-        directory will be used.
+        Base directory inside which an isolated temporary subdirectory is
+        created for intermediate files. By default ``None``, in which case
+        the system temporary directory is used.
 
     Returns
     -------
@@ -154,58 +159,68 @@ def match_pypher(
         this should reproduce ``target_psf``.
     """
 
-    if tmp_dir is None:
-        tmp_dir = Path.cwd()
-    if (
-        isinstance(source_psf, PathLike) or isinstance(source_psf, str)
-    ) and oversample == 1:
-        source_path = source_psf
+    base_tmp: Path | None
+    if tmp_dir is not None:
+        base_tmp = Path(tmp_dir)
+        base_tmp.mkdir(parents=True, exist_ok=True)
     else:
-        if isinstance(source_psf, PathLike) or isinstance(source_psf, str):
-            source_psf = fits.getdata(source_psf)
+        base_tmp = None
 
-        source_path = tmp_dir / "psf_a.fits"
-        header = fits.Header()
-        header["PIXSCALE"] = pixscale / oversample
-        if oversample != 1:
-            source_psf = zoom(source_psf, oversample)
-        source_psf /= source_psf.sum()
-        fits.writeto(source_path, data=source_psf, header=header, overwrite=True)
+    with tempfile.TemporaryDirectory(dir=base_tmp) as work_dir:
+        work_path = Path(work_dir)
 
-    if (
-        isinstance(target_psf, PathLike) or isinstance(target_psf, str)
-    ) and oversample == 1:
-        target_path = target_psf
-    else:
-        if isinstance(target_psf, PathLike) or isinstance(target_psf, str):
-            target_psf = fits.getdata(target_psf)
-        target_path = tmp_dir / "psf_b.fits"
-        header = fits.Header()
-        header["PIXSCALE"] = pixscale / oversample
-        if oversample != 1:
-            target_psf = zoom(target_psf, oversample)
-        target_psf /= target_psf.sum()
-        fits.writeto(target_path, data=target_psf, header=header, overwrite=True)
+        if isinstance(source_psf, (PathLike, str)) and oversample == 1:
+            source_path = Path(source_psf)
+        else:
+            if isinstance(source_psf, (PathLike, str)):
+                source_psf = fits.getdata(source_psf)
 
-        # fits.writeto(DIR_KERNELS+'psf_b.fits',target_psf,header=hdr,overwrite=True)
-    if out_path is None:
-        out_path = tmp_dir / "kernel_a_to_b.fits"
+            source_path = work_path / "psf_a.fits"
+            header = fits.Header()
+            header["PIXSCALE"] = pixscale / oversample
+            if oversample != 1:
+                source_psf = zoom(source_psf, oversample)
+            source_psf /= source_psf.sum()
+            fits.writeto(source_path, data=source_psf, header=header, overwrite=True)
 
-    out_path.unlink(missing_ok=True)
+        if isinstance(target_psf, (PathLike, str)) and oversample == 1:
+            target_path = Path(target_psf)
+        else:
+            if isinstance(target_psf, (PathLike, str)):
+                target_psf = fits.getdata(target_psf)
 
-    os.system(f"pypher {source_path} {target_path} {out_path} -r {pypher_r:.3g}")
-    with fits.open(out_path, mode="update") as kern_hdul:
-        # kernel = kern_hdul[0].data
-        if oversample != 1:
-            kern_hdul[0].data = block_reduce(kern_hdul[0].data, oversample)
+            target_path = work_path / "psf_b.fits"
+            header = fits.Header()
+            header["PIXSCALE"] = pixscale / oversample
+            if oversample != 1:
+                target_psf = zoom(target_psf, oversample)
+            target_psf /= target_psf.sum()
+            fits.writeto(target_path, data=target_psf, header=header, overwrite=True)
 
-        kern_hdul[0].data /= kern_hdul[0].data.sum()
-        kern_hdul.flush()
+        tmp_kernel_path = work_path / "kernel_a_to_b.fits"
+        subprocess.run(
+            [
+                "pypher",
+                str(source_path),
+                str(target_path),
+                str(tmp_kernel_path),
+                "-r",
+                f"{pypher_r:.3g}",
+            ],
+            check=True,
+        )
 
-        kernel = kern_hdul[0].data.copy()
+        with fits.open(tmp_kernel_path) as kern_hdul:
+            kernel_data = np.asarray(kern_hdul[0].data)
+            if oversample != 1:
+                kernel_data = block_reduce(kernel_data, oversample)
+            kernel = np.array(kernel_data / kernel_data.sum(), copy=True)
+            kern_hdr = kern_hdul[0].header.copy()
 
-    for p in ["psf_a.fits", "psf_b.fits", "kernel_a_to_b.fits"]:
-        (tmp_dir / p).unlink(missing_ok=True)
+    if out_path is not None:
+        out_file = Path(out_path)
+        with atomic_write_path(out_file) as tmp_out:
+            fits.writeto(tmp_out, data=kernel, header=kern_hdr, overwrite=True)
 
     return kernel
 
