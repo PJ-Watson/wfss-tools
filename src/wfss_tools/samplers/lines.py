@@ -1,6 +1,4 @@
-"""
-Functions and classes for generating specific types of model spectra.
-"""
+"""Emission-line wavelength tables and filter wavelength coverage helpers."""
 
 import numpy as np
 

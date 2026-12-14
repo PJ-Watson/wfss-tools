@@ -57,7 +57,7 @@ class SpectralDataModel(ABC):
     backend_type: str = "base"
     _registry: dict[str, type[SpectralDataModel]] = {}
     _builtin_backends: dict[str, tuple[str, str | None]] = {
-        "grizli_multibeam": ("wfss_tools.grism.backends.grizli", "grizli"),
+        "grizli_multibeam": ("wfss_tools.backends.grizli", "grizli"),
     }
 
     def __init_subclass__(cls, **kwargs: Any) -> None:

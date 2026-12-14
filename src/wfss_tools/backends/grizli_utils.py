@@ -1,4 +1,4 @@
-"""Grizli-specific helper utilities for stacking and clustering grism beams."""
+"""Grizli-specific helpers for clustering, stacking beams, and beam PSFs."""
 
 from copy import deepcopy
 
@@ -9,7 +9,8 @@ from grizli.multifit import MultiBeam
 from numpy.typing import ArrayLike
 from tqdm import tqdm
 
-from wfss_tools.grism.utils import gen_stpsf, shift_and_accumulate_2d
+from wfss_tools.imaging.psf import gen_stpsf
+from wfss_tools.imaging.reproject import shift_and_accumulate_2d
 
 __all__ = ["cluster_beams_centres", "gen_stacked_beams", "gen_psf"]
 
@@ -391,7 +392,7 @@ def gen_psf(
     """
     Generate a PSF aligned with the direct image in extracted beams.
 
-    Wraps :func:`wfss_tools.grism.utils.gen_stpsf` for backward
+    Wraps :func:`wfss_tools.imaging.psf.gen_stpsf` for backward
     compatibility with `grizli.multifit.MultiBeam` objects, matching the
     rotation of the direct imaging via ``"PA_APER"`` and reprojecting onto
     the direct image WCS of each unique grism and filter combination.
@@ -405,14 +406,14 @@ def gen_psf(
     reproject_method : str, optional
         The function used for reprojecting the PSF onto the beam WCS.
         Must be ``"exact"`` (`reproject.reproject_exact`) or ``"subpixel"``
-        (`wfss_tools.grism.utils.reproject_subpixel`). Default is
+        (`wfss_tools.imaging.reproject.reproject_subpixel`). Default is
         ``"exact"``.
     subpixel_sampling : int, optional
         Subpixel sampling factor used when ``reproject_method="subpixel"``.
         Default is ``5``.
     **stpsf_kwargs : dict
         Additional keyword arguments forwarded to
-        :func:`wfss_tools.grism.utils.gen_stpsf`.
+        :func:`wfss_tools.imaging.psf.gen_stpsf`.
 
     Returns
     -------

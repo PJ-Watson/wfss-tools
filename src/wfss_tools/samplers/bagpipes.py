@@ -1,4 +1,4 @@
-"""Utility functions relating to `bagpipes`."""
+"""Bagpipes posterior template sampler for spatially-resolved fitting."""
 
 import ast
 import multiprocessing
@@ -23,12 +23,8 @@ except ImportError:
 
 from numpy.typing import ArrayLike, NDArray
 
-from wfss_tools.grism import float_dtype
-from wfss_tools.grism.samplers import (
-    TemplateSampler,
-    dumps_numpy_json,
-    loads_numpy_json,
-)
+from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.utils import dumps_numpy_json, float_dtype, loads_numpy_json
 
 __all__ = ["BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
 

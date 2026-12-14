@@ -1,14 +1,19 @@
-"""Base classes for 2D spatially-resolved SED fitting."""
+"""Base classes and result dataclass for Stage 2 2D SED fitting."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from wfss_tools.grism.samplers import GrizliTemplateSampler, TemplateSampler
+from wfss_tools.samplers.base import TemplateSampler
+
+if TYPE_CHECKING:
+    from wfss_tools.samplers.grizli import GrizliTemplateSampler
 
 __all__ = ["SEDFitResult", "SEDFitter2D", "NullSEDFitter"]
 
@@ -126,7 +131,7 @@ class SEDFitter2D:
         **kwargs,
     ) -> TemplateSampler:
         """
-        Instantiate a `~wfss_tools.grism.samplers.TemplateSampler`.
+        Instantiate a `~wfss_tools.samplers.base.TemplateSampler`.
 
         This can be passed directly to the resolved grism modelling
         (i.e. Stage 3 in the current workflow).
@@ -158,7 +163,7 @@ class SEDFitter2D:
         -------
         TemplateSampler
             An initialised template sampler ready for
-            `~wfss_tools.grism.multiregion.MultiRegionFit`.
+            `~wfss_tools.fitting.multiregion.MultiRegionFit`.
         """
         raise NotImplementedError("Subclasses should implement this method.")
 
@@ -170,7 +175,7 @@ class NullSEDFitter(SEDFitter2D):
     Currently this is designed to work with `grizli` templates.
 
     This bypasses photometric SED fitting while preserving the Stage 2 ->
-    Stage 3 dataclass, allowing `~wfss_tools.grism.multiregion.MultiRegionFit`
+    Stage 3 dataclass, allowing `~wfss_tools.fitting.multiregion.MultiRegionFit`
     to fit spatially-resolved empirical `grizli` templates across the
     Stage 1 segmentation regions.
     """
@@ -214,7 +219,7 @@ class NullSEDFitter(SEDFitter2D):
         **kwargs,
     ) -> GrizliTemplateSampler:
         """
-        Instantiate a `~wfss_tools.grism.samplers.GrizliTemplateSampler`.
+        Instantiate a `~wfss_tools.samplers.grizli.GrizliTemplateSampler`.
 
         Parameters
         ----------
@@ -244,6 +249,8 @@ class NullSEDFitter(SEDFitter2D):
         GrizliTemplateSampler
             An initialised `grizli` template sampler.
         """
+        from wfss_tools.samplers.grizli import GrizliTemplateSampler
+
         scalar_z = float(np.median(self.obj_z))
         return GrizliTemplateSampler(
             posterior_dir=fit_result.binned_data_path.parent,

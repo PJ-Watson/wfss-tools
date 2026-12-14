@@ -1,24 +1,34 @@
-"""Shared utility functions without any instrument dependencies."""
+"""Shared instrument-agnostic and miscellaneous utilities, and JSON helpers."""
 
 from __future__ import annotations
 
 import datetime
+import json
+import os
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 if TYPE_CHECKING:
     from astropy.io import fits
     from numpy.typing import ArrayLike
 
 __all__ = [
+    "float_dtype",
     "recursive_merge",
     "seg_slice",
     "parse_filter_from_header",
     "log_with_offset",
+    "dumps_numpy_json",
+    "loads_numpy_json",
     "LINE_UP",
     "LINE_CLEAR",
 ]
+
+# Allow for environment variable override if necessary
+float_dtype = np.dtype(os.getenv("MULTIREGION_FLOAT_DTYPE", "f8")).type
 
 
 def recursive_merge(d1: dict, d2: dict) -> dict:
@@ -236,4 +246,113 @@ def parse_filter_from_header(
 
     return filt.upper()
 
-    return
+
+def _numpy_json_default(obj: Any) -> Any:
+    """
+    Serialise NumPy arrays, NumPy scalars, and paths for JSON encoding.
+
+    Parameters
+    ----------
+    obj : Any
+        The object to convert into a JSON-serialisable representation.
+
+    Returns
+    -------
+    Any
+        A JSON-serialisable dictionary, scalar, or string representation of
+        ``obj``.
+
+    Raises
+    ------
+    TypeError
+        If ``obj`` is not a supported NumPy or `~pathlib.Path` type.
+    """
+    if isinstance(obj, np.ndarray):
+        return {"__ndarray__": obj.tolist(), "dtype": str(obj.dtype)}
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+
+def _encode_json_tuples(obj: Any) -> Any:
+    """
+    Recursively tag tuples so JSON round-trips preserve tuples and lists.
+
+    Parameters
+    ----------
+    obj : Any
+        The nested data structure to traverse and encode.
+
+    Returns
+    -------
+    Any
+        A copy of ``obj`` with all `tuple` instances wrapped in
+        ``{"__tuple__": [...]}`` mappings.
+    """
+    if isinstance(obj, tuple):
+        return {"__tuple__": [_encode_json_tuples(v) for v in obj]}
+    if isinstance(obj, list):
+        return [_encode_json_tuples(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _encode_json_tuples(v) for k, v in obj.items()}
+    return obj
+
+
+def _numpy_json_object_hook(data_dict: dict[str, Any]) -> Any:
+    """
+    Deserialise JSON objects containing tagged NumPy arrays and tuples.
+
+    Parameters
+    ----------
+    data_dict : dict[str, Any]
+        A decoded JSON dictionary passed by `json.loads`.
+
+    Returns
+    -------
+    Any
+        A reconstructed `~numpy.ndarray` or `tuple` if tagged, otherwise
+        ``data_dict`` unchanged.
+    """
+    if "__ndarray__" in data_dict:
+        return np.asarray(data_dict["__ndarray__"], dtype=data_dict["dtype"])
+    if "__tuple__" in data_dict:
+        return tuple(data_dict["__tuple__"])
+    return data_dict
+
+
+def dumps_numpy_json(data: dict[str, Any]) -> str:
+    """
+    Serialise a dictionary containing NumPy objects and tuples to JSON.
+
+    Parameters
+    ----------
+    data : dict[str, Any]
+        The dictionary to serialise. May contain nested `~numpy.ndarray`
+        objects, NumPy scalars, `tuple` instances, and `~pathlib.Path`
+        objects.
+
+    Returns
+    -------
+    str
+        A JSON-formatted string preserving array dtypes and tuples.
+    """
+    return json.dumps(_encode_json_tuples(data), default=_numpy_json_default)
+
+
+def loads_numpy_json(raw: str) -> dict[str, Any]:
+    """
+    Deserialise a JSON string containing tagged NumPy objects and tuples.
+
+    Parameters
+    ----------
+    raw : str
+        A JSON string produced by `dumps_numpy_json`.
+
+    Returns
+    -------
+    dict[str, Any]
+        The reconstructed dictionary with NumPy arrays and tuples restored.
+    """
+    return json.loads(raw, object_hook=_numpy_json_object_hook)

@@ -1,4 +1,4 @@
-"""Top-level workflow managers coordinating alignment, 2D SED, and grism fitting."""
+"""Top-level workflow manager coordinating Stages 1, 2, and 3."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from wfss_tools.grism.alignment import BeamAligner
-from wfss_tools.grism.multiregion import MultiRegionFit
-from wfss_tools.sed.core_2d import NullSEDFitter, SEDFitResult, SEDFitter2D
+from wfss_tools.fitting.multiregion import MultiRegionFit
+from wfss_tools.imaging.aligner import BeamAligner
+from wfss_tools.sed.base import NullSEDFitter, SEDFitResult, SEDFitter2D
 
 if TYPE_CHECKING:
-    from wfss_tools.grism.backends.base import SpectralDataModel
+    from wfss_tools.backends.base import SpectralDataModel
 
 __all__ = ["MultiRegionManager"]
 
@@ -39,12 +39,12 @@ class MultiRegionManager:
     obj_z : float
         The redshift of the object to fit.
     sed_fitter : SEDFitter2D | None, optional
-        An explicit `~wfss_tools.sed.core_2d.SEDFitter2D` instance. If
+        An explicit `~wfss_tools.sed.base.SEDFitter2D` instance. If
         ``None`` (default), the backend is selected from
         ``config["sed"]["method"]`` (defaulting to
-        `~wfss_tools.sed.bagpipes2d.Bagpipes2D`).
+        `~wfss_tools.sed.bagpipes.Bagpipes2D`).
     data_model : SpectralDataModel | None, optional
-        An explicit `~wfss_tools.grism.backends.base.SpectralDataModel`
+        An explicit `~wfss_tools.backends.base.SpectralDataModel`
         observational backend passed through to Stage 1 alignment and
         Stage 3 fitting, by default ``None``.
     """
@@ -73,7 +73,7 @@ class MultiRegionManager:
             match method:
                 case "bagpipes":
                     try:
-                        from wfss_tools.sed.bagpipes2d import Bagpipes2D
+                        from wfss_tools.sed.bagpipes import Bagpipes2D
                     except ImportError as exc:
                         raise ImportError(
                             "`bagpipes` and `bagpipes-extended` are required when "
@@ -96,7 +96,7 @@ class MultiRegionManager:
         ----------
         **kwargs : dict, optional
             Additional keyword arguments forwarded to
-            `~wfss_tools.grism.alignment.BeamAligner`.
+            `~wfss_tools.imaging.aligner.BeamAligner`.
 
         Returns
         -------
@@ -163,7 +163,7 @@ class MultiRegionManager:
             ``self.data_model``, by default ``None``.
         **kwargs : dict, optional
             Additional keyword arguments overriding
-            ``grism_fit_kwargs`` in `~wfss_tools.grism.multiregion.MultiRegionFit.fit_at_z`.
+            ``grism_fit_kwargs`` in `~wfss_tools.fitting.multiregion.MultiRegionFit.fit_at_z`.
 
         Returns
         -------

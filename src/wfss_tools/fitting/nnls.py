@@ -1,6 +1,4 @@
-"""
-Tools for performing NNLS optimisation.
-"""
+"""Non-negative least-squares (NNLS) solvers for spectral fitting."""
 
 import os
 
@@ -11,7 +9,7 @@ from numba import jit, njit
 from numpy.typing import ArrayLike, NDArray
 from scipy import sparse as sp
 
-from wfss_tools.grism import float_dtype
+from wfss_tools.utils import float_dtype
 
 __all__ = [
     "CDNNLS",

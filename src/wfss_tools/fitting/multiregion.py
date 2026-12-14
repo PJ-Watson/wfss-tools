@@ -1,6 +1,4 @@
-"""
-The core routines for orchestrating a multi-region fit to WFSS data.
-"""
+"""Core routines for orchestrating a Stage 3 multi-region spectral fit."""
 
 from __future__ import annotations
 
@@ -24,17 +22,18 @@ from numba import jit
 from numpy.typing import ArrayLike, NDArray
 from tqdm import tqdm
 
-from wfss_tools.grism import float_dtype
-from wfss_tools.grism.backends.base import LineModelData, SpectralDataModel
-from wfss_tools.grism.fitting_tools import _solve_nnls
-from wfss_tools.grism.samplers import (
-    TemplateSampler,
+from wfss_tools.backends.base import LineModelData, SpectralDataModel
+from wfss_tools.fitting.nnls import _solve_nnls
+from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
+from wfss_tools.sed.base import SEDFitResult
+from wfss_tools.utils import (
+    LINE_UP,
     dumps_numpy_json,
+    float_dtype,
     loads_numpy_json,
+    log_with_offset,
 )
-from wfss_tools.grism.specgen import CLOUDY_LINE_MAP
-from wfss_tools.sed.core_2d import SEDFitResult
-from wfss_tools.utils import LINE_UP, log_with_offset
 
 __all__ = [
     "MultiRegionFit",
@@ -176,7 +175,7 @@ class MultiRegionFit:
         file produced by Stage 1. Required before calling `run_all` or
         `fit_at_z`.
     template_sampler : TemplateSampler, optional
-        An initialised `~wfss_tools.grism.samplers.TemplateSampler`
+        An initialised `~wfss_tools.samplers.TemplateSampler`
         subclass providing spectral templates for each spatial region.
     sed_fit_result : SEDFitResult, optional
         Optional Stage 2 output dataclass used to record SED fitting
@@ -787,7 +786,7 @@ class MultiRegionFit:
             The redshift at which the object will be fitted, by default
             ``0.0``.
         template_sampler : TemplateSampler, optional
-            An initialised `~wfss_tools.grism.samplers.TemplateSampler`
+            An initialised `~wfss_tools.samplers.TemplateSampler`
             providing spectral templates for each spatial region. If
             ``None`` (default), uses ``self.template_sampler``.
         fit_background : bool, optional

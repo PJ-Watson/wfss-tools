@@ -1,4 +1,4 @@
-"""Pipeline utility functions."""
+"""Direct-image file discovery and FITS header pattern matching."""
 
 from __future__ import annotations
 

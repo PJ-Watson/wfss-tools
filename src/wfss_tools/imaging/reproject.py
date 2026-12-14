@@ -1,57 +1,636 @@
-"""
-General utility functions related to handling grism data.
-"""
+"""WCS manipulation, subpixel reprojection, and direct-image alignment."""
 
 from __future__ import annotations
 
-import datetime
-import importlib
-from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-import astropy
 import astropy.units as u
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
+from astropy.wcs import utils as wcs_utils
 from numba import njit
 from numpy.typing import ArrayLike, NDArray
-
-from wfss_tools.utils import parse_filter_from_header
+from reproject import reproject_adaptive, reproject_exact, reproject_interp
+from reproject.mosaicking import find_optimal_celestial_wcs
+from scipy import ndimage
 
 if TYPE_CHECKING:
     from grizli.model import BeamCutout
 
-    from wfss_tools.grism.backends.base import SpectralDataModel
+    from wfss_tools.backends.base import SpectralDataModel
 
 __all__ = [
+    "gen_new_wcs",
+    "pc_to_cd",
+    "pad_wcs",
+    "calc_full_var",
+    "reproject_image",
+    "shift_and_accumulate_2d",
+    "reproject_subpixel",
+    "get_bounding_cutout_slice",
     "align_direct_images",
-    "gen_stpsf",
 ]
 
-_LAZY_GRIZLI_EXPORTS: dict[str, str] = {
-    "cluster_beams_centres": "wfss_tools.grism.backends.grizli_utils",
-    "gen_stacked_beams": "wfss_tools.grism.backends.grizli_utils",
-    "gen_psf": "wfss_tools.grism.backends.grizli_utils",
-}
+
+def gen_new_wcs(
+    ref_path: PathLike,
+    ref_hdu_index: int = 0,
+    resolution: float | u.Quantity = 0.04,
+    padding: int | tuple[int, int] = 100,
+) -> tuple[WCS, tuple[int, int]]:
+    """
+    Generate a new WCS for a given reference image.
+
+    The new WCS is North-aligned, and can optionally take on a specified
+    pixel scale. Padding is applied relative to the minimal extent of the
+    reference image (ignoring NaNs).
+
+    Parameters
+    ----------
+    ref_path : PathLike
+        The path of the reference image, to which all other images will be
+        cropped.
+    ref_hdu_index : int, optional
+        The index of the HDU containing the reference image, by default 0.
+    resolution : float | `~astropy.units.Quantity`, optional
+        The pixel scale used in the new WCS. If a float is supplied, the
+        units are assumed to be arcseconds. By default 0.04.
+    padding : int | tuple[int, int], optional
+        The padding to apply around the reference image in pixels, by
+        default 100. If a tuple is supplied, the values are applied in the
+        order (axis2, axis1).
+
+    Returns
+    -------
+    new_wcs : `~astropy.wcs.WCS`
+        The new WCS, as calculated from the input parameters.
+    new_shape : (int, int)
+        The shape of the array required to cover the reproject reference
+        image, and the associated padding.
+    """
+
+    if isinstance(resolution, u.Quantity):
+        resolution = resolution.to(u.arcsec)
+    else:
+        resolution *= u.arcsec
+
+    with fits.open(ref_path) as ref_hdul:
+        ref_hdu = ref_hdul[ref_hdu_index]
+
+        min_wcs, min_shape = find_optimal_celestial_wcs(
+            ref_hdu, auto_rotate=True, resolution=resolution
+        )
+
+        if len(np.atleast_1d(padding)) == 1:
+            padding = (padding, padding)
+
+        padded_wcs = pad_wcs(min_wcs, padding)
+        padded_shape = (min_shape[0] + padding[1] * 2, min_shape[1] + padding[0] * 2)
+
+        new_wcs, new_shape = find_optimal_celestial_wcs(
+            (padded_shape, padded_wcs), resolution=resolution
+        )
+
+        del ref_hdu, ref_hdul
+
+    return new_wcs, new_shape
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily import `grizli`-dependent helper functions on demand."""
-    if name in _LAZY_GRIZLI_EXPORTS:
-        module = importlib.import_module(_LAZY_GRIZLI_EXPORTS[name])
-        value = getattr(module, name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def pc_to_cd(
+    hdr_in: fits.Header,
+) -> fits.Header:
+    """
+    Convert a PC matrix to a CD matrix.
+
+    `astropy.wcs.WCS` recognises CD keywords as input but converts them
+    and works internally with the PC matrix.
+    `~astropy.wcs.WCS.to_header` returns the PC matrix even if the input
+    was a CD matrix. This can cause problems if used to update an existing
+    header with a CD matrix, so we convert between the two.
+
+    Adapated from `stwcs.wcsutil.altwcs.pc2cd`.
+
+    Parameters
+    ----------
+    hdr_in : `~astropy.io.fits.Header`
+        The input header, containing a PC matrix.
+
+    Returns
+    -------
+    `~astropy.io.fits.Header`
+        The output header, containing a CD matrix.
+    """
+    hdr = deepcopy(hdr_in)
+    cdelt1 = hdr.pop("CDELT1", 1)
+    cdelt2 = hdr.pop("CDELT2", 1)
+    hdr["CD1_1"] = (
+        cdelt1 * hdr.pop("PC1_1", 1),
+        "partial of first axis coordinate w.r.t. x",
+    )
+    hdr["CD1_2"] = (
+        cdelt1 * hdr.pop("PC1_2", 0),
+        "partial of first axis coordinate w.r.t. y",
+    )
+    hdr["CD2_1"] = (
+        cdelt2 * hdr.pop("PC2_1", 0),
+        "partial of second axis coordinate w.r.t. x",
+    )
+    hdr["CD2_2"] = (
+        cdelt2 * hdr.pop("PC2_2", 1),
+        "partial of second axis coordinate w.r.t. y",
+    )
+    return hdr
 
 
-def __dir__() -> list[str]:
-    """List public module attributes including lazy `grizli` exports."""
-    return sorted(set(globals()) | set(__all__) | set(_LAZY_GRIZLI_EXPORTS))
+def pad_wcs(
+    wcs_in: WCS,
+    padding: int | tuple[int, int],
+) -> WCS:
+    """
+    Add padding to all relevant WCS keywords.
+
+    Adapted from `grizli.model.ImageData.add_padding_to_wcs`, with
+    minor modifications to avoid slicing attributes of
+    `~astropy.wcs.Wcsprm`, and allowing for symmetrical padding.
+
+    Parameters
+    ----------
+    wcs_in : `~astropy.wcs.WCS`
+        The input WCS.
+    padding : int | tuple[int, int]
+        The number of pixels with which to pad the input WCS.
+
+    Returns
+    -------
+    `~astropy.wcs.WCS`
+        The output (padded) WCS.
+    """
+
+    wcs_out = wcs_in.deepcopy()
+
+    is_new = True
+    for attr in ["naxis1", "_naxis1"]:
+        if hasattr(wcs_out, attr):
+            is_new = False
+            value = wcs_out.__getattribute__(attr)
+            if value is not None:
+                wcs_out.__setattr__(attr, value + 2 * padding[1])
+
+    for attr in ["naxis2", "_naxis2"]:
+        if hasattr(wcs_out, attr):
+            is_new = False
+            value = wcs_out.__getattribute__(attr)
+            if value is not None:
+                wcs_out.__setattr__(attr, value + 2 * padding[0])
+
+    # Handle changing astropy.wcs.WCS attributes
+    if is_new:
+        wcs_out._naxis[0] += 2 * padding[1]
+        wcs_out._naxis[1] += 2 * padding[0]
+
+        wcs_out.naxis1, wcs_out.naxis2 = wcs_out._naxis
+    else:
+        wcs_out.naxis1 = wcs_out._naxis1
+        wcs_out.naxis2 = wcs_out._naxis2
+
+    # Mutable attribute of `astropy.wcs.wcsprm`
+    wcs_out.wcs.crpix = np.array(
+        [wcs_out.wcs.crpix[0] + padding[1], wcs_out.wcs.crpix[1] + padding[0]]
+    )
+
+    # Pad CRPIX for SIP
+    for wcs_ext in [wcs_out.sip]:
+        if wcs_ext is not None:
+            wcs_ext.crpix[0] += np.array(
+                [wcs_ext.crpix[0] + padding[1], wcs_ext.crpix[1] + padding[0]]
+            )
+
+    # Pad CRVAL for Lookup Table, if necessary (e.g., ACS)
+    for wcs_ext in [wcs_out.cpdis1, wcs_out.cpdis2, wcs_out.det2im1, wcs_out.det2im2]:
+        if wcs_ext is not None:
+            wcs_ext.crval = np.array(
+                [wcs_ext.crval[0] + padding[1], wcs_ext.crval[1] + padding[0]]
+            )
+
+    return wcs_out
+
+
+def calc_full_var(
+    sci_path: PathLike,
+    wht_path: PathLike,
+    exp_path: PathLike,
+    sci_hdu_index: int = 0,
+    wht_hdu_index: int = 0,
+    exp_hdu_index: int = 0,
+    compress: bool = True,
+    overwrite: bool = False,
+) -> PathLike:
+    """
+    Calculate the full variance array from "sci", "wht", and "exp" images.
+
+    These images are assumed to have been processed by `grizli`. The "exp"
+    image can be reconstructed from a downsampled array if necessary. The
+    output array will be saved to the same directory as `exp_path`.
+
+    Parameters
+    ----------
+    sci_path : PathLike
+        The path of the science image, containing the measured fluxes.
+    wht_path : PathLike
+        The path of the weight image, containing the inverse variance from
+        the sky and read noise.
+    exp_path : PathLike
+        The path of the exposure image, containing the exposure time map.
+    sci_hdu_index : int, optional
+        The index of the HDU containing the science image, by default 0.
+    wht_hdu_index : int, optional
+        The index of the HDU containing the weight image, by default 0.
+    exp_hdu_index : int, optional
+        The index of the HDU containing the exposure time map, by
+        default 0.
+    compress : bool, optional
+        If True (default), the output file will be compressed and saved
+        with the extension ".fits.gz".
+    overwrite : bool, optional
+        Overwrite the file if it exists already, by default False.
+
+    Returns
+    -------
+    PathLike
+        The path of the new variance array.
+    """
+
+    sci_path = Path(sci_path)
+    exp_path = Path(exp_path)
+    wht_path = Path(wht_path)
+
+    output_path = deepcopy(exp_path)
+    if output_path.suffix == ".gz":
+        output_path = output_path.with_suffix("")
+
+    output_path = output_path.with_name(
+        f"{output_path.name}{".gz" if compress else ""}".replace("_exp", "_var")
+    )
+
+    if output_path.is_file() and (not overwrite):
+        print(
+            f"'{output_path.name}' already exists. Set `overwrite=True` "
+            "if you wish to overwrite this file."
+        )
+        return output_path
+
+    else:
+
+        with fits.open(exp_path) as exp_hdul:
+
+            exp_hdr = exp_hdul[exp_hdu_index].header
+            sample = int(exp_hdr.get("SAMPLE", 1))
+
+            with fits.open(sci_path) as sci_hdul:
+                if sample == 1:
+                    full_exp = exp_hdul[exp_hdu_index].data
+                else:
+                    full_exp = np.memmap(
+                        output_path.parent / "temp_exp.dat",
+                        dtype=float,
+                        mode="w+",
+                        shape=(sci_hdul[sci_hdu_index].data.shape),
+                    )
+                    # Grow the exposure map to the original frame
+                    # full_exp = np.zeros(sci_hdul[sci_hdu_index].data.shape, dtype=int)
+                    full_exp[int(sample / 2) :: sample, int(sample / 2) :: sample] += (
+                        exp_hdul[exp_hdu_index].data * 1.0
+                    )
+                    full_exp = ndimage.maximum_filter(full_exp, sample, output=full_exp)
+
+                del exp_hdul[exp_hdu_index].data
+
+                print("Grown full exp map")
+
+                # Multiplicative factors that have been applied since the original count-rate images
+                phot_scale = 1.0
+
+                for k in ["PHOTMJSR", "PHOTSCAL"]:
+                    # print(f"{k} {exp_hdr[k]:.3f}")
+                    phot_scale /= exp_hdr.get(k, 1)
+
+                # Unit and pixel area scale factors
+                if "OPHOTFNU" in exp_hdr:
+                    phot_scale *= exp_hdr.get("PHOTFNU", 1) / exp_hdr.get("OPHOTFNU", 1)
+
+                # "effective_gain" = electrons per DN of the mosaic
+                # effective_gain = phot_scale * full_exp
+                full_exp *= phot_scale
+                print("Calculated effective gain")
+
+                # Poisson variance in mosaic DN
+                # var_poisson_dn = (
+                #     np.maximum(sci_hdul[sci_hdu_index].data, 0) / effective_gain
+                # )
+                full_exp /= np.maximum(sci_hdul[sci_hdu_index].data, 0)
+                full_exp = full_exp ** (-1)
+                del sci_hdul[sci_hdu_index].data
+
+                print("About to open wht")
+
+                with fits.open(wht_path) as wht_hdul:
+                    # Original variance from the `wht` image = RNOISE + BACKGROUND
+                    # var_wht = 1 / wht_hdul[wht_hdu_index].data
+                    full_exp += 1 / wht_hdul[wht_hdu_index].data
+
+                    del wht_hdul[wht_hdu_index].data
+
+                    new_hdr = sci_hdul[0].header.copy()
+                    # new_hdr[]
+
+                    # New total variance
+                    # var_total = var_wht + var_poisson_dn
+
+                    print("Making HDUList")
+                    var_hdul = fits.HDUList(
+                        [fits.PrimaryHDU(data=full_exp, header=new_hdr)]
+                    )
+                    print("Writing output")
+
+                    var_hdul.writeto(output_path, overwrite=True)
+
+        return output_path
+
+
+def reproject_image(
+    input_path: PathLike,
+    output_path: PathLike,
+    output_wcs: WCS,
+    output_shape: tuple[int, int],
+    input_hdu_index: int = 0,
+    method: str = "adaptive",
+    conserve_flux: bool = True,
+    compress: bool = True,
+    overwrite: bool = False,
+    prefix: str = "repr_",
+    preliminary_buffer: int | None = 250,
+    **reproject_kwargs,
+) -> PathLike:
+    """
+    Reproject an image to a new WCS.
+
+    A wrapper around `reproject`, for file handling and default
+    parameters. If `~reproject.reproject_adaptive` is used as the
+    method, the flux is conserved by default (``conserve_flux=True``). For
+    other methods, the input is assumed to be in surface brightness units.
+
+    Parameters
+    ----------
+    input_path : PathLike
+        The path of the original image.
+    output_path : PathLike
+        The path of the output file. If a directory is passed, the output
+        filename will be the same as the input, with the addition of
+        ``prefix``.
+    output_wcs : `~astropy.wcs.WCS`
+        The new WCS onto which the image will be reprojected.
+    output_shape : tuple[int,int]
+        The shape of the reprojected image.
+    input_hdu_index : int, optional
+        The index of the HDU containing the input image, by default 0.
+    method : {"interp", "adaptive", "exact"}
+        The reprojection method to use, by default ``"adaptive"``.
+    conserve_flux : bool, optional
+        If True (default), the input flux will be conserved. This will
+        only work if ``method="adaptive"``.
+    compress : bool, optional
+        If True (default), the output file will be compressed and saved
+        with the extension ".fits.gz".
+    overwrite : bool, optional
+        Overwrite the file if it exists already, by default False.
+    prefix : str, optional
+        The string to prepend to the output filename, by default
+        ``"repr_"``. Only used if ``output_path`` is a directory.
+    preliminary_buffer : int | None, optional
+        For very large images, perform a rough initial crop, padded by
+        ``preliminary_buffer``, before the full reprojection. By default,
+        this is set to 250 pixels.
+    **reproject_kwargs : dict, optional
+        Additional keyword arguments to pass to the reproject function.
+
+    Returns
+    -------
+    PathLike
+        The path of the reprojected image.
+
+    Raises
+    ------
+    ValueError
+        An error will be raised if the ``method`` argument is not valid.
+
+    Notes
+    -----
+    To reproject a segmentation map, call this function with
+    ``method=interp`` and ``order="nearest-neighbour"``.
+    """
+
+    if output_path.is_dir():
+        _path = deepcopy(Path(input_path))
+        if _path.suffix == ".gz":
+            _path = _path.with_suffix("")
+
+        output_path = (
+            Path(output_path) / f"{prefix}{_path.name}{".gz" if compress else ""}"
+        )
+    # else:
+    #     output_path = output_path.parent / output_path.name.with_name
+
+    if output_path.is_file() and (not overwrite):
+        print(
+            f"'{output_path.name}' already exists. Set `overwrite=True` "
+            "if you wish to overwrite this file."
+        )
+        return output_path
+
+    else:
+
+        match method:
+            case "interp":
+                reproject_fn = reproject_interp
+            case "adaptive":
+                reproject_fn = reproject_adaptive
+                if "conserve_flux" not in reproject_kwargs.keys():
+                    reproject_kwargs["conserve_flux"] = conserve_flux
+            case "exact":
+                reproject_fn = reproject_exact
+            case _:
+                raise ValueError(
+                    f'"{method}" is not a valid reproject function. '
+                    'Please supply one of "interp", "adaptive", or '
+                    '"exact".'
+                )
+
+        if "parallel" not in reproject_kwargs.keys():
+            reproject_kwargs["parallel"] = True
+        if "block_size" not in reproject_kwargs.keys():
+            reproject_kwargs["block_size"] = "auto"
+        if "return_footprint" not in reproject_kwargs.keys():
+            reproject_kwargs["return_footprint"] = False
+
+        with fits.open(input_path) as orig_hdul:
+
+            print("Opened")
+
+            out_hdul = fits.HDUList()
+            out_hdr = deepcopy(orig_hdul[input_hdu_index].header)
+
+            hdr_partial = output_wcs.to_header()
+
+            # Necessary if working with cd matrices,
+            # else hdr not updated properly
+            if WCS(out_hdr).wcs.has_cd:
+                hdr_partial = pc_to_cd(hdr_partial)
+
+            out_hdr.update(hdr_partial)
+            print("Updated header")
+
+            # print ()
+            if preliminary_buffer is not None:
+                print("Using buffer")
+                corners = np.array(
+                    [
+                        [-preliminary_buffer, -preliminary_buffer],
+                        [-preliminary_buffer, output_shape[1] + preliminary_buffer],
+                        [
+                            preliminary_buffer + output_shape[0],
+                            output_shape[1] + preliminary_buffer,
+                        ],
+                        [preliminary_buffer + output_shape[0], -preliminary_buffer],
+                    ]
+                )
+
+                orig_wcs = WCS(orig_hdul[input_hdu_index].header.copy())
+                # # orig_data = orig_hdul[input_hdu_index].data
+                # print (dir(orig_wcs))
+                # print (orig_wcs.array_shape)
+                # # print (getattr(orig_wcs, "naxis1",getattr(orig_wcs, "_naxis1")))
+                # print (orig_hdul[input_hdu_index].data.shape)
+
+                proj_corners = wcs_utils.pixel_to_pixel(
+                    output_wcs, orig_wcs, *corners.T
+                )
+                crop_slice = (
+                    slice(
+                        int(np.nanmax([np.nanmin(proj_corners[1]), 0])),
+                        int(
+                            np.nanmin(
+                                [np.nanmax(proj_corners[1]), orig_wcs.array_shape[1]]
+                            )
+                        ),
+                    ),
+                    slice(
+                        int(np.nanmax([np.nanmin(proj_corners[0]), 0])),
+                        int(
+                            np.nanmin(
+                                [np.nanmax(proj_corners[0]), orig_wcs.array_shape[0]]
+                            )
+                        ),
+                    ),
+                )
+            print("About to reproject")
+            out_dtype = orig_hdul[input_hdu_index].data.dtype
+
+            repr_output = reproject_fn(
+                # orig_hdul[input_hdu_index],
+                (
+                    (orig_hdul[input_hdu_index].data[crop_slice], orig_wcs[crop_slice])
+                    if preliminary_buffer is not None
+                    else orig_hdul[input_hdu_index]
+                ),
+                output_wcs,
+                shape_out=output_shape,
+                **reproject_kwargs,
+            )
+
+            # from drizzlepac import adrizzle
+            # from grizli import utils as grizli_utils
+
+            # adrizzle.log.setLevel("ERROR")
+            # drizzler = adrizzle.do_driz
+
+            # orig_data = orig_hdul[input_hdu_index].data
+            # orig_wcs = WCS(orig_hdul[input_hdu_index])
+
+            # orig_wcs.pscale = np.abs(grizli_utils.get_wcs_pscale(orig_wcs))
+            # output_wcs.pscale = np.abs(grizli_utils.get_wcs_pscale(output_wcs))
+
+            # print (orig_wcs.pscale, output_wcs.pscale)
+            # # exit()
+
+            # sh = output_shape
+            # outsci = np.zeros(sh, dtype=np.float32)
+            # outwht = np.zeros(sh, dtype=np.float32)
+            # outctx = np.zeros(sh, dtype=np.int32)
+
+            # drizzler(
+            #     # orig_data.astype(np.float32),
+            #     # orig_wcs,
+            #     # np.ones_like(orig_data).astype(np.float32),
+            #     orig_data[crop_slice].astype(np.float32),
+            #     orig_wcs[crop_slice],
+            #     np.ones_like(orig_data[crop_slice]).astype(np.float32),
+            #     output_wcs,
+            #     outsci,
+            #     outwht,
+            #     outctx,
+            #     1.0,
+            #     "cps",
+            #     1,
+            #     wcslin_pscale=orig_wcs.pscale,
+            #     uniqid=1,
+            #     pixfrac=1.0,
+            #     kernel="square",
+            #     fillval="0",
+            #     wcsmap=grizli_utils.WCSMapAll,
+            # )
+
+            # area_ratio = (orig_wcs.pscale / output_wcs.pscale)**2
+
+            # spatial_scale = 1.0
+            # flux_density_scale = spatial_scale**2
+
+            # outsci *= area_ratio * flux_density_scale
+
+            # repr_output = outsci
+
+            # Check if footprint array returned
+            if type(repr_output) == tuple:
+                out_hdul.append(
+                    fits.ImageHDU(
+                        data=repr_output[0].astype(out_dtype),
+                        header=out_hdr,
+                    )
+                )
+                out_hdul.append(
+                    fits.ImageHDU(
+                        data=repr_output[1],
+                        header=out_hdr,
+                        name="FOOTPRINT",
+                    )
+                )
+            else:
+                out_hdul.append(
+                    fits.ImageHDU(
+                        data=repr_output.astype(out_dtype),
+                        header=out_hdr,
+                    )
+                )
+
+            if reproject_kwargs.get("order") in ["nearest-neighbor", 0]:
+                out_hdul[0].data[~(out_hdul[0].data >= 0)] = 0
+
+            out_hdul.writeto(output_path, overwrite=True)
+
+        return output_path
 
 
 @njit(fastmath=False, parallel=False, cache=True, boundscheck=False)
@@ -496,7 +1075,7 @@ def align_direct_images(
     ----------
     ref_beam : BeamCutout, SpectralDataModel, or tuple, optional
         Reference object providing target WCS and shape, either a
-        `~wfss_tools.grism.backends.base.SpectralDataModel`, a
+        `~wfss_tools.backends.base.SpectralDataModel`, a
         `grizli.model.BeamCutout`, or a ``(wcs, shape)`` tuple. Optional
         when both ``ref_wcs`` and ``ref_shape`` are supplied, by default
         ``None``.
@@ -516,7 +1095,7 @@ def align_direct_images(
     reproject_method : str, optional
         The function to use for reprojecting the images to the target WCS.
         Must be one of ``"exact"`` (`reproject.reproject_exact`) or
-        ``"subpixel"`` (`wfss_tools.grism.utils.reproject_subpixel`).
+        ``"subpixel"`` (`wfss_tools.imaging.reproject.reproject_subpixel`).
         By default, ``"exact"``.
     subpixel_sampling : int, optional
         The subpixel sampling factor to use for reprojection. Only used if
@@ -653,291 +1232,3 @@ def align_direct_images(
             new_info_dict[k][img_type] = str(out_file)
 
     return new_info_dict
-
-
-def _meta_get(meta: Mapping[str, Any] | fits.Header, *keys: str) -> Any:
-    """Return the first non-None value matching any candidate key in `meta`."""
-    for key in keys:
-        for candidate in (key, key.lower(), key.upper()):
-            if candidate in meta and meta[candidate] is not None:
-                return meta[candidate]
-    return None
-
-
-def gen_stpsf(
-    ref_wcs: WCS,
-    ref_shape: tuple[int, int],
-    instrument: str | None = None,
-    filter_name: str | None = None,
-    ra: float | None = None,
-    dec: float | None = None,
-    pa_aper: float | None = None,
-    date_obs: str | astropy.time.Time | None = None,
-    aperture_name: str | None = None,
-    detector: str | None = None,
-    detector_position: tuple[float, float] | None = None,
-    metadata: Mapping[str, Any] | fits.Header | None = None,
-    fov_pixels: int | None = None,
-    bounding_cutout_kwargs: dict | None = None,
-    reproject_method: str = "exact",
-    subpixel_sampling: int = 5,
-    calc_psf_kwargs: dict | None = None,
-) -> NDArray[np.float32]:
-    """
-    Generate a PSF model with ``stpsf`` aligned to a reference WCS.
-
-    Supports both JWST instruments (via ``stpsf.instrument``) and Roman WFI
-    (via ``stpsf.roman.WFI``). Observing metadata may be passed directly as
-    keyword arguments or extracted from a header or mapping passed via
-    ``metadata``.
-
-    Parameters
-    ----------
-    ref_wcs : astropy.wcs.WCS
-        The target celestial WCS onto which the generated PSF is
-        reprojected.
-    ref_shape : tuple[int, int]
-        The ``(ny, nx)`` pixel shape of the reference output image.
-    instrument : str, optional
-        Instrument name (e.g. ``"NIRISS"``, ``"NIRCAM"``, ``"MIRI"``,
-        ``"WFI"``). If ``None``, inferred from ``metadata``.
-    filter_name : str, optional
-        Filter or optical element name passed to ``stpsf``. If ``None``,
-        inferred from ``metadata``.
-    ra : float, optional
-        Right ascension of the PSF centre in degrees. If ``None``, inferred
-        from ``metadata`` or ``ref_wcs.wcs.crval[0]``.
-    dec : float, optional
-        Declination of the PSF centre in degrees. If ``None``, inferred
-        from ``metadata`` or ``ref_wcs.wcs.crval[1]``.
-    pa_aper : float, optional
-        Aperture position angle in degrees East of North. If ``None``,
-        inferred from ``metadata`` (``"PA_APER"``), defaulting to ``0.0``.
-    date_obs : str or astropy.time.Time, optional
-        Observation timestamp used to load time-dependent JWST OPDs. If
-        ``None``, inferred from ``metadata`` (``"DATE-BEG"`` or
-        ``"DATE-OBS"``).
-    aperture_name : str, optional
-        JWST aperture name passed to
-        ``inst.set_position_from_aperture_name``. Defaults to ``"NIS_CEN"``
-        when ``instrument`` is ``"NIRISS"`` and neither ``aperture_name``
-        nor ``metadata["APERNAME"]`` is set.
-    detector : str, optional
-        Detector name (primarily used for Roman ``WFI``, where ``"SCAxx"``
-        is mapped to ``"WFIxx"``). If ``None``, inferred from ``metadata``.
-    detector_position : tuple[float, float], optional
-        ``(x, y)`` detector pixel position for field-dependent PSFs. If
-        ``None``, inferred from ``metadata``.
-    metadata : Mapping[str, Any] or astropy.io.fits.Header, optional
-        FITS header or dictionary supplying fallback instrument and
-        observing parameters when explicit keyword arguments are ``None``.
-    fov_pixels : int, optional
-        Field of view size in detector pixels passed to ``inst.calc_psf``.
-        If ``None``, derived from ``ref_wcs`` or ``ref_shape``.
-    bounding_cutout_kwargs : dict, optional
-        Keyword arguments forwarded to `get_bounding_cutout_slice`.
-    reproject_method : str, optional
-        Method for reprojecting the PSF onto ``ref_wcs``. Must be
-        ``"exact"`` (`reproject.reproject_exact`) or ``"subpixel"``
-        (`wfss_tools.grism.utils.reproject_subpixel`). Default is
-        ``"exact"``.
-    subpixel_sampling : int, optional
-        Subpixel oversampling factor used when
-        ``reproject_method="subpixel"``. Default is ``5``.
-    calc_psf_kwargs : dict, optional
-        Additional keyword arguments forwarded to ``inst.calc_psf``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Reprojected ``float32`` PSF array with shape ``ref_shape``.
-    """
-    try:
-        import stpsf
-    except ImportError as exc:
-        raise ImportError(
-            "`stpsf` is required for `gen_stpsf()`. "
-            "Install it with `pip install wfss-tools[psf]`."
-        ) from exc
-
-    meta: Mapping[str, Any] | fits.Header = metadata if metadata is not None else {}
-
-    inst_val = (
-        instrument
-        if instrument is not None
-        else _meta_get(meta, "instrument", "INSTRUME")
-    )
-    if inst_val is None:
-        raise ValueError(
-            "An `instrument` name must be provided explicitly or via `metadata`."
-        )
-    inst_key = str(inst_val).strip().upper()
-    telescope = _meta_get(meta, "telescope", "TELESCOP")
-
-    if filter_name is not None:
-        filt = filter_name
-    elif isinstance(meta, fits.Header):
-        try:
-            filt = parse_filter_from_header(meta, filter_only=True)
-        except KeyError:
-            filt = None
-    else:
-        filt = _meta_get(
-            meta,
-            "filter_name",
-            "filter",
-            "FILTER",
-            "element",
-            "ELEMENT",
-            "optical_element",
-            "OPTICAL_ELEMENT",
-        )
-
-    if filt is not None and str(filt).strip().upper().startswith("CLEAR"):
-        pupil = _meta_get(meta, "pupil", "PUPIL")
-        if pupil is not None and not str(pupil).strip().upper().startswith("CLEAR"):
-            filt = str(pupil).strip().upper()
-
-    ra_val = ra if ra is not None else _meta_get(meta, "ra", "RA", "CRVAL1")
-    if ra_val is None:
-        ra_val = float(ref_wcs.wcs.crval[0])
-    dec_val = dec if dec is not None else _meta_get(meta, "dec", "DEC", "CRVAL2")
-    if dec_val is None:
-        dec_val = float(ref_wcs.wcs.crval[1])
-
-    pa_val = pa_aper if pa_aper is not None else _meta_get(meta, "pa_aper", "PA_APER")
-    if pa_val is None:
-        pa_val = 0.0
-
-    if bounding_cutout_kwargs is None:
-        bounding_cutout_kwargs = {}
-
-    match reproject_method:
-        case "exact":
-            from reproject import reproject_exact as reproject_fn
-
-            reproject_kwargs = dict(
-                parallel=True,
-                block_size="auto",
-                return_footprint=False,
-            )
-        case "subpixel":
-            reproject_fn = reproject_subpixel
-            reproject_kwargs = dict(subsample=subpixel_sampling)
-        case _:
-            raise ValueError(
-                f"Invalid reproject_method '{reproject_method}'. "
-                "Must be one of 'exact' or 'subpixel'."
-            )
-
-    is_roman = inst_key in {"WFI", "ROMAN_WFI"} or (
-        telescope is not None and str(telescope).strip().upper() == "ROMAN"
-    )
-    if is_roman:
-        inst = stpsf.roman.WFI()
-        if filt is not None:
-            inst.filter = filt
-        det = (
-            detector
-            if detector is not None
-            else _meta_get(meta, "detector", "DETECTOR")
-        )
-        if det is not None:
-            det_str = str(det).strip().upper()
-            if det_str.startswith("SCA"):
-                det_str = f"WFI{det_str[3:]}"
-            inst.detector = det_str
-    else:
-        inst = stpsf.instrument(inst_key)
-        aper = (
-            aperture_name
-            if aperture_name is not None
-            else _meta_get(meta, "aperture_name", "APERNAME")
-        )
-        if aper is None and inst_key == "NIRISS":
-            aper = "NIS_CEN"
-        if aper is not None:
-            inst.set_position_from_aperture_name(aper)
-        if filt is not None:
-            inst.filter = filt
-        obs_date = (
-            date_obs
-            if date_obs is not None
-            else _meta_get(meta, "date_obs", "DATE-BEG", "DATE-OBS")
-        )
-        if obs_date is not None:
-            if not isinstance(obs_date, astropy.time.Time):
-                obs_date = astropy.time.Time(obs_date)
-            inst.load_wss_opd_by_date(
-                obs_date, verbose=False, plot=False, choice="closest"
-            )
-
-    det_pos = (
-        detector_position
-        if detector_position is not None
-        else _meta_get(meta, "detector_position")
-    )
-    if det_pos is not None:
-        inst.detector_position = tuple(det_pos)
-
-    if fov_pixels is None:
-        naxis = np.asarray(ref_wcs._naxis, dtype=int)
-        if np.all(naxis > 0):
-            fov_pixels = int(np.nanmax(naxis) * 2 + 1)
-        else:
-            fov_pixels = int(max(ref_shape) * 2 + 1)
-
-    psf_kwargs = dict(calc_psf_kwargs or {})
-    psf_kwargs.setdefault("fov_pixels", fov_pixels)
-    psf = inst.calc_psf(**psf_kwargs)
-
-    if "DET_DIST" in psf:
-        psf_data = psf["DET_DIST"].data
-    elif "DET_SAMP" in psf:
-        psf_data = psf["DET_SAMP"].data
-    else:
-        psf_data = psf[0].data
-
-    if psf_data.dtype not in [np.float32, np.dtype(">f4")]:
-        psf_data = psf_data.astype(np.float32)
-
-    psf_wcs = WCS(naxis=2)
-    psf_wcs.wcs.crpix = (np.asarray(psf_data.shape[::-1]) + 1) / 2
-    psf_wcs.wcs.crval = [float(ra_val), float(dec_val)]
-    rotation_angle_rad = np.radians(float(pa_val) - 360.0)
-    psf_wcs.wcs.cd = (
-        np.array(
-            [
-                [np.cos(rotation_angle_rad), -np.sin(rotation_angle_rad)],
-                [np.sin(rotation_angle_rad), np.cos(rotation_angle_rad)],
-            ]
-        )
-        * (inst.pixelscale * u.arcsec).to(u.deg).value
-    )
-    psf_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-    psf_wcs.wcs.cunit = ["deg", "deg"]
-    psf_wcs.wcs.set()
-
-    sly, slx = get_bounding_cutout_slice(
-        out_wcs=ref_wcs,
-        out_shape=ref_shape,
-        in_wcs=psf_wcs,
-        in_shape=psf_data.shape,
-        **bounding_cutout_kwargs,
-    )
-
-    sub_wcs = psf_wcs.slice([sly, slx])
-
-    blotted = reproject_fn(
-        (psf_data[sly, slx], sub_wcs),
-        ref_wcs,
-        shape_out=ref_shape,
-        **reproject_kwargs,
-    )
-
-    if reproject_method == "exact":
-        ref_area = ref_wcs.proj_plane_pixel_area().value
-        blotted *= ref_area / (sub_wcs.proj_plane_pixel_area().value)
-
-    blotted = np.nan_to_num(blotted, nan=0.0)
-    return blotted.astype(np.float32)

@@ -1,4 +1,4 @@
-"""A module for stacking grism beams, aligning imaging, and spatial binning."""
+"""Stage 1 workflow class for stacking beams, aligning images, and binning."""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ from typing import TYPE_CHECKING
 from astropy.io import fits
 from numpy.typing import ArrayLike
 
-from wfss_tools.grism.utils import align_direct_images
-from wfss_tools.sed.binning import bin_and_save
+from wfss_tools.imaging.binning import bin_and_save
+from wfss_tools.imaging.reproject import align_direct_images
 from wfss_tools.utils import recursive_merge
 
 if TYPE_CHECKING:
     from astropy.wcs import WCS
     from grizli.multifit import MultiBeam
 
-    from wfss_tools.grism.backends.base import SpectralDataModel
+    from wfss_tools.backends.base import SpectralDataModel
 
 __all__ = ["BeamAligner"]
 
@@ -56,17 +56,17 @@ class BeamAligner:
         or defaults to ``True``.
     stack_beam_kwargs : dict | None, optional
         Additional parameters to pass through to
-        `~wfss_tools.grism.utils.gen_stacked_beams`.
+        `~wfss_tools.backends.grizli_utils.gen_stacked_beams`.
     multibeam_kwargs : dict | None, optional
         Additional parameters to pass through to
         `grizli.multifit.MultiBeam`, if used.
     binning_kwargs : dict | None, optional
         Additional parameters to pass through to
-        `~wfss_tools.sed.binning.bin_and_save`.
+        `~wfss_tools.imaging.binning.bin_and_save`.
     reproject_method : str | None, optional
         The method used to reproject direct images to the beam WCS. Must
         be one of ``"exact"`` (`reproject.reproject_exact`) or
-        ``"subpixel"`` (`~wfss_tools.grism.utils.reproject_subpixel`). If
+        ``"subpixel"`` (`~wfss_tools.imaging.reproject.reproject_subpixel`). If
         ``None`` (default), uses the value from ``config`` or defaults to
         ``"exact"``.
     subpixel_sampling : int | None, optional
@@ -89,7 +89,7 @@ class BeamAligner:
         The directory where aligned beams, cutout images, and binned
         photometry will be written. If ``None`` (default), uses the value
         from ``config`` or defaults to ``<out_dir>/binned_data``.
-    data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+    data_model : ~wfss_tools.backends.base.SpectralDataModel | None, optional
         An optional observational backend providing reference geometry
         and segmentation maps when aligning without ``*beams.fits``
         files, by default ``None``.
@@ -363,7 +363,7 @@ class BeamAligner:
             and grism. If ``None`` (default), uses ``self.use_stacks``.
         stack_beam_kwargs : dict | None, optional
             Any additional parameters to pass through to
-            `~wfss_tools.grism.utils.gen_stacked_beams`.
+            `~wfss_tools.backends.grizli_utils.gen_stacked_beams`.
         overwrite : bool, optional
             If ``True``, regenerate and overwrite any existing aligned or
             stacked ``*beams.fits`` file. By default ``False``.
@@ -389,7 +389,7 @@ class BeamAligner:
 
         from grizli.multifit import MultiBeam
 
-        from wfss_tools.grism.backends.grizli_utils import gen_stacked_beams
+        from wfss_tools.backends.grizli_utils import gen_stacked_beams
 
         new_beam_loc = self.default_beam_path
 
@@ -463,7 +463,7 @@ class BeamAligner:
             ``self.default_beam_path``).
         bounding_cutout_kwargs : dict | None, optional
             Any additional parameters to pass through to
-            `~wfss_tools.grism.utils.get_bounding_cutout_slice`.
+            `~wfss_tools.imaging.reproject.get_bounding_cutout_slice`.
         overwrite : bool, optional
             If ``True``, overwrite existing realigned filter cutouts. By
             default ``False``.
@@ -475,7 +475,7 @@ class BeamAligner:
             The subpixel sampling factor when
             ``reproject_method="subpixel"``. If ``None`` (default), uses
             ``self.subpixel_sampling``.
-        data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+        data_model : ~wfss_tools.backends.base.SpectralDataModel | None, optional
             Backend providing ``reference_wcs`` and ``reference_shape``,
             by default ``None``.
         ref_wcs : ~astropy.wcs.WCS | None, optional
@@ -562,7 +562,7 @@ class BeamAligner:
             uses ``self.beam_path`` or ``self.default_beam_path``.
         binning_kwargs : dict | None, optional
             Any additional parameters to pass through to
-            `~wfss_tools.sed.binning.bin_and_save`.
+            `~wfss_tools.imaging.binning.bin_and_save`.
         overwrite : bool, optional
             If ``True``, regenerate and overwrite any existing binned
             photometry file. By default ``False``.
@@ -570,7 +570,7 @@ class BeamAligner:
             Explicit segmentation map array or FITS path. Overrides
             ``data_model.reference_seg_map`` and ``beam_path``. By default
             ``None``.
-        data_model : ~wfss_tools.grism.backends.base.SpectralDataModel | None, optional
+        data_model : ~wfss_tools.backends.base.SpectralDataModel | None, optional
             Backend providing ``reference_seg_map`` when ``seg_map`` is
             not supplied explicitly, by default ``None``.
 
@@ -664,7 +664,7 @@ class BeamAligner:
             on ``obj_id`` and ``extractions_dir``.
         bounding_cutout_kwargs : dict | None, optional
             Any additional parameters to pass through to
-            `~wfss_tools.grism.utils.get_bounding_cutout_slice`.
+            `~wfss_tools.imaging.reproject.get_bounding_cutout_slice`.
         overwrite_beams : bool, optional
             If ``True``, overwrite any existing aligned/stacked beams
             file. By default ``False``.

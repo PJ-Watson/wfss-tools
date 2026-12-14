@@ -1,4 +1,9 @@
-"""Grizli MultiBeam implementation of `SpectralDataModel` with direct CSC dispersion."""
+"""
+Grizli MultiBeam implementation of `SpectralDataModel`.
+
+This includes direct CSC dispersion, making it much faster than the
+regular grizli dispersion model for multiregion fitting.
+"""
 
 from __future__ import annotations
 
@@ -21,10 +26,13 @@ from numba import jit
 from numpy.typing import NDArray
 from reproject import reproject_interp
 
-from wfss_tools.grism import float_dtype
-from wfss_tools.grism.backends.base import LineModelData, SpectralDataModel
-from wfss_tools.grism.samplers import dumps_numpy_json, loads_numpy_json
-from wfss_tools.utils import recursive_merge
+from wfss_tools.backends.base import LineModelData, SpectralDataModel
+from wfss_tools.utils import (
+    dumps_numpy_json,
+    float_dtype,
+    loads_numpy_json,
+    recursive_merge,
+)
 
 __all__ = [
     "DEFAULT_PLINE",

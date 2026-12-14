@@ -1,4 +1,4 @@
-"""A module for performing 2D SED fits with bagpipes."""
+"""Stage 2 spatially-resolved 2D SED fitting using `bagpipes`."""
 
 from functools import partial
 from os import PathLike
@@ -13,8 +13,8 @@ from bagpipes_extended.sed.atlas_generator import AtlasGenerator
 from numpy.typing import ArrayLike
 
 import wfss_tools
-from wfss_tools.grism.bagpipes_utils import BagpipesTemplateSampler
-from wfss_tools.sed.core_2d import SEDFitResult, SEDFitter2D
+from wfss_tools.samplers.bagpipes import BagpipesTemplateSampler
+from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
 from wfss_tools.utils import recursive_merge
 
 __all__ = ["Bagpipes2D"]
@@ -381,7 +381,7 @@ class Bagpipes2D(SEDFitter2D):
         obj_z : float | ArrayLike | None, optional
             This can be used to override the redshift used for fitting, in
             case of a mismatch between the model atlas and the object of
-            interest. See `~wfss_tools.sed.bagpipes2d.Bagpipes2D.gen_atlas`
+            interest. See `~wfss_tools.sed.bagpipes.Bagpipes2D.gen_atlas`
             for more details.
         z_range : float | None, optional
             As above. If ``None`` (default), uses ``self.z_range``.
