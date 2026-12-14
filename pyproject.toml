@@ -34,6 +34,7 @@ dependencies = [
     "h5py>=3.12",
     "numba>=0.61",
     "pyyaml>=6.0",
+    "threadpoolctl>=3.1",
 ]
 
 [project.optional-dependencies]

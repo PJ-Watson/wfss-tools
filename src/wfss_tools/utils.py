@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime
 import json
 import os
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,16 +17,28 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
 __all__ = [
+    "THREAD_ENV_VARS",
     "float_dtype",
     "recursive_merge",
     "seg_slice",
     "parse_filter_from_header",
     "log_with_offset",
+    "limit_threadpools",
+    "pin_worker_threads",
     "dumps_numpy_json",
     "loads_numpy_json",
     "LINE_UP",
     "LINE_CLEAR",
 ]
+
+THREAD_ENV_VARS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
 
 # Allow for environment variable override if necessary
 float_dtype = np.dtype(os.getenv("MULTIREGION_FLOAT_DTYPE", "f8")).type
@@ -356,3 +369,133 @@ def loads_numpy_json(raw: str) -> dict[str, Any]:
         The reconstructed dictionary with NumPy arrays and tuples restored.
     """
     return json.loads(raw, object_hook=_numpy_json_object_hook)
+
+
+def _validate_threadpool_user_api(user_api: str | None) -> None:
+    """Validate optional ``threadpoolctl`` API selector."""
+    if user_api is not None and user_api not in ("blas", "openmp"):
+        raise ValueError(
+            f"`user_api` must be None, 'blas', or 'openmp', got {user_api!r}."
+        )
+
+
+@contextmanager
+def limit_threadpools(
+    n_threads: int | None = 1,
+    *,
+    user_api: str | None = None,
+) -> Iterator[None]:
+    """
+    Temporarily cap BLAS and OpenMP runtime thread pools.
+
+    This only applies an upper-bound cap. Any libraries already running
+    with fewer than or equal to the requested thread limit are left
+    untouched, so any inner calls never override stricter outer thread
+    limits. Previous thread counts are restored on exit.
+
+    If ``threadpoolctl`` is unavailable, this returns without applying any
+    cap.
+
+    Parameters
+    ----------
+    n_threads : int or None, optional
+        The maximum number of threads to allow. Negative values or ``None``
+        will resolve to the process CPU affinity count via
+        `~wfss_tools.config.resolve_n_cores`, and values ``<= 1`` clamp
+        to ``1``. By default ``1``.
+    user_api : {'blas', 'openmp'} or None, optional
+        Restrict the limit to either ``"blas"`` or ``"openmp"`` libraries,
+        or apply to both when ``None``. By default ``None``.
+
+    Yields
+    ------
+    None
+        Control returns while the thread-pool cap is active.
+
+    Raises
+    ------
+    ValueError
+        If ``user_api`` is not ``None``, ``"blas"``, or ``"openmp"``.
+    """
+    from wfss_tools.config import resolve_n_cores
+
+    _validate_threadpool_user_api(user_api)
+    eff_threads = resolve_n_cores(n_threads)
+
+    try:
+        from threadpoolctl import ThreadpoolController
+    except ImportError:
+        yield
+        return
+
+    controller = ThreadpoolController()
+    saved: list[tuple[Any, int]] = []
+    for lib in controller.lib_controllers:
+        if user_api is not None and lib.user_api != user_api:
+            continue
+        current = lib.get_num_threads()
+        if current is not None and current > eff_threads:
+            saved.append((lib, current))
+            lib.set_num_threads(eff_threads)
+
+    try:
+        yield
+    finally:
+        for lib, prev in saved:
+            lib.set_num_threads(prev)
+
+
+def pin_worker_threads(
+    n_threads: int = 1,
+    *,
+    user_api: str | None = None,
+) -> None:
+    """
+    Pin BLAS and OpenMP environment variables and active thread pools.
+
+    This sets standard threading environment variables so child libraries
+    initialised later will inherit the limit, and caps any already-loaded
+    BLAS or OpenMP runtimes whose active thread count exceeds the target.
+
+    Parameters
+    ----------
+    n_threads : int, optional
+        Maximum number of threads to allow. Negative values resolve to the
+        process CPU affinity count via `~wfss_tools.config.resolve_n_cores`,
+        and values ``<= 1`` clamp to ``1``. By default ``1``.
+    user_api : {'blas', 'openmp'} or None, optional
+        Restrict pinning to either ``"blas"`` or ``"openmp"`` settings, or
+        pin both when ``None``. By default ``None``.
+
+    Raises
+    ------
+    ValueError
+        If ``user_api`` is not ``None``, ``"blas"``, or ``"openmp"``.
+    """
+    from wfss_tools.config import resolve_n_cores
+
+    _validate_threadpool_user_api(user_api)
+    eff_threads = resolve_n_cores(n_threads)
+    thread_str = str(eff_threads)
+
+    if user_api in (None, "openmp"):
+        os.environ["OMP_NUM_THREADS"] = thread_str
+        os.environ.setdefault("OMP_PROC_BIND", "FALSE")
+
+    if user_api in (None, "blas"):
+        for var in THREAD_ENV_VARS:
+            if var != "OMP_NUM_THREADS":
+                os.environ[var] = thread_str
+
+    try:
+        from threadpoolctl import ThreadpoolController
+    except ImportError:
+        return
+
+    controller = ThreadpoolController()
+    for lib in controller.lib_controllers:
+        if user_api is not None and lib.user_api != user_api:
+            continue
+        current = lib.get_num_threads()
+        if current is not None and current > eff_threads:
+            lib.set_num_threads(eff_threads)
