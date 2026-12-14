@@ -34,24 +34,12 @@ from wfss_tools.grism.samplers import (
 )
 from wfss_tools.grism.specgen import CLOUDY_LINE_MAP
 from wfss_tools.sed.core_2d import SEDFitResult
-from wfss_tools.utils import (
-    LINE_UP,
-    log_with_offset,
-    recursive_merge,
-)
+from wfss_tools.utils import LINE_UP, log_with_offset
 
 __all__ = [
-    "DEFAULT_PLINE",
     "MultiRegionFit",
     "deduplicate_region_spectra",
 ]
-
-DEFAULT_PLINE: dict[str, Any] = {
-    "pixscale": 0.06,
-    "pixfrac": 1.0,
-    "size": 5,
-    "kernel": "lanczos3",
-}
 
 
 def _resolve_cpu_count(cpu_count: int) -> int:
@@ -293,24 +281,12 @@ class MultiRegionFit:
         grism_cfg = cfg.get("grism", {})
         self.field_name = grism_cfg.get("field_name", "")
 
-        default_multib_kwargs = {
-            "min_mask": 0.0,
-            "min_sens": 0.0,
-            "mask_resid": False,
-            "verbose": False,
-            "fcontam": 0.2,
-            "group_name": self.field_name,
-        }
-        self.multibeam_kwargs = recursive_merge(
-            default_multib_kwargs, grism_cfg.get("multibeam_kwargs", {})
-        )
-
         self.grism_fit_kwargs: dict[str, Any] = {
             "fit_background": grism_cfg.get("fit_background", True),
             "poly_order": grism_cfg.get("poly_order", 0),
             "n_samples": grism_cfg.get("n_region_samples", 3),
             "n_iters": grism_cfg.get("n_iters", 10),
-            "bad_pa_threshold": grism_cfg.get("bad_pa_threshold", 1.6),
+            "bad_pa_threshold": grism_cfg.get("bad_pa_threshold", None),
             "spec_wavs": grism_cfg.get("spec_wavs", None),
             "veldisp": grism_cfg.get("veldisp", 50.0),
             "out_dir": grism_cfg.get("out_dir", "multiregion"),
@@ -322,7 +298,7 @@ class MultiRegionFit:
             "use_lines": grism_cfg.get("use_lines", CLOUDY_LINE_MAP),
             "save_lines": grism_cfg.get("save_lines", True),
             "save_stacks": grism_cfg.get("save_stacks", True),
-            "pline": grism_cfg.get("pline", DEFAULT_PLINE),
+            "pline": grism_cfg.get("pline", None),
             "seed": grism_cfg.get("seed", 2744),
             "nnls_method": grism_cfg.get("nnls_method", "adelie"),
             "nnls_iters": grism_cfg.get("nnls_iters", 100),
@@ -348,12 +324,16 @@ class MultiRegionFit:
         SpectralDataModel
             An initialised observational data backend.
         """
+        extra_cfg: dict[str, Any] = {}
+        if self.grism_fit_kwargs.get("bad_pa_threshold") is not None:
+            extra_cfg["bad_pa_threshold"] = self.grism_fit_kwargs["bad_pa_threshold"]
+        if self.grism_fit_kwargs.get("pline") is not None:
+            extra_cfg["pline"] = self.grism_fit_kwargs["pline"]
+
         return SpectralDataModel.from_config(
             self.config,
             beam_path=self.beam_path,
-            multibeam_kwargs=self.multibeam_kwargs,
-            bad_pa_threshold=self.grism_fit_kwargs.get("bad_pa_threshold", 1.6),
-            pline=self.grism_fit_kwargs.get("pline", DEFAULT_PLINE),
+            **extra_cfg,
         )
 
     def load_inputs(
@@ -786,7 +766,7 @@ class MultiRegionFit:
         use_lines: ArrayLike = CLOUDY_LINE_MAP,
         save_lines: bool = True,
         save_stacks: bool = True,
-        pline: dict[str, Any] = DEFAULT_PLINE,
+        pline: dict[str, Any] | None = None,
         seed: int = 2744,
         nnls_method: str = "adelie",
         nnls_iters: int | ArrayLike = 100,
@@ -867,8 +847,8 @@ class MultiRegionFit:
             rectified. By default ``True``.
             TODO: implement the rectification in the grizli backend.
         pline : dict, optional
-            Parameters for generating the drizzled emission line maps.
-            Defaults to `~wfss_tools.grism.DEFAULT_PLINE`.
+            Backend-specific parameters for generating emission-line maps.
+            Defaults to ``None`` (delegated to the backend).
         seed : int, optional
             The base seed for random sampling, by default ``2744``.
         nnls_method : {"adelie", "scipy"}, optional
@@ -951,7 +931,7 @@ class MultiRegionFit:
         self.n_shifted = int(n_shifted)
         self.n_shifted_samples = int(n_shifted_samples)
         self.veldisp = float(veldisp)
-        self.pline = dict(pline)
+        self.pline = dict(pline) if pline is not None else {}
 
         self.temp_dir = Path(temp_dir) if temp_dir is not None else Path.cwd()
         if memmap:
@@ -1674,10 +1654,10 @@ class MultiRegionFit:
             ``"cloudy"``, ``"grizli"``, and ``"wave"`` keys. Defaults to
             ``CLOUDY_LINE_MAP``.
         pline : dict, optional
-            Drizzle parameters passed to the backend (e.g.
+            Backend-specific parameters passed to the backend (e.g.
             ``{"pixscale": 0.03, "pixfrac": 0.8, "kernel": "lanczos3"}``).
-            If ``None`` (default), uses ``self.pline`` (or
-            ``DEFAULT_PLINE``).
+            If ``None`` (default), uses ``self.pline`` when non-empty or
+            delegates defaults to the backend.
         out_dir : PathLike, optional
             The output directory for the ``*.line.fits`` and PNG files. If
             ``None`` (default), uses ``self.multireg_out_dir``.
@@ -1703,9 +1683,8 @@ class MultiRegionFit:
         eff_cpu_count = _resolve_cpu_count(cpu_count)
         self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
-        eff_pline = dict(
-            pline if pline is not None else getattr(self, "pline", DEFAULT_PLINE)
-        )
+        raw_pline = pline if pline is not None else getattr(self, "pline", None)
+        eff_pline = dict(raw_pline) if raw_pline else None
         target_dir = (
             Path(out_dir)
             if out_dir is not None

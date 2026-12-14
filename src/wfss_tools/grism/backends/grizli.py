@@ -571,11 +571,14 @@ class GrizliBeamBackend(SpectralDataModel):
             eff_pa = backend_cfg["bad_pa_threshold"]
         else:
             eff_pa = grism_cfg.get("bad_pa_threshold", 1.6)
+        if eff_pa is None:
+            eff_pa = backend_cfg.get(
+                "bad_pa_threshold", grism_cfg.get("bad_pa_threshold", 1.6)
+            )
 
-        eff_pline = kwargs.pop(
-            "pline",
-            backend_cfg.get("pline", grism_cfg.get("pline", DEFAULT_PLINE)),
-        )
+        eff_pline = kwargs.pop("pline", None)
+        if eff_pline is None:
+            eff_pline = backend_cfg.get("pline", grism_cfg.get("pline", DEFAULT_PLINE))
         beams = kwargs.pop("beams", beam_path)
         if beams is None or (
             isinstance(beams, (str, PathLike)) and not Path(beams).is_file()

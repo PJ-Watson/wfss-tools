@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "wfss-tools"
 dynamic = ["version"]
 authors = [
-  { name="Peter J. Watson", email="peter.watson+NT@inaf.it" },
+  { name="Peter J. Watson", email="peter.watson@oca.eu" },
 ]
 description = "A set of tools for processing and fitting spatially-resolved WFSS data."
 readme = "README.md"
@@ -52,7 +52,10 @@ grizli = [
     "drizzlepac>=3.11.0",
     "scikit-learn",
 ]
-all = ["wfss-tools[adaptive-binning, bagpipes, grizli]"]
+psf = [
+    "stpsf",
+]
+all = ["wfss-tools[adaptive-binning, bagpipes, grizli, psf]"]
 
 [project.urls]
 "Homepage" = "https://github.com/PJ-Watson/wfss-tools"
