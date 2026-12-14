@@ -1,9 +1,11 @@
 """Stage 2 spatially-resolved 2D SED fitting using `bagpipes`."""
 
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import partial
 from os import PathLike
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Self
 
 import numpy as np
 from astropy.table import Table
@@ -13,11 +15,133 @@ from bagpipes_extended.sed.atlas_generator import AtlasGenerator
 from numpy.typing import ArrayLike
 
 import wfss_tools
-from wfss_tools.samplers.bagpipes import BagpipesTemplateSampler
+from wfss_tools.config import (
+    ConfigSection,
+    WFSSConfig,
+    load_config,
+    resolve_n_cores,
+    resolve_paths,
+    validate_bool,
+    validate_core_spec,
+    validate_int,
+    validate_mapping,
+    validate_number,
+    validate_path_str,
+    validate_str,
+)
+from wfss_tools.samplers.bagpipes import BagpipesSamplerConfig, BagpipesTemplateSampler
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
-from wfss_tools.utils import recursive_merge
 
-__all__ = ["Bagpipes2D"]
+__all__ = ["BagpipesConfig", "Bagpipes2D"]
+
+
+@dataclass
+class BagpipesConfig(ConfigSection):
+    """
+    The configuration schema and parameter defaults for ``[sed.bagpipes]``.
+
+    Attributes
+    ----------
+    sfh_type : str
+        The star-formation history parameterisation for
+        ``generate_fit_params``.
+    min_age_bin : int | float
+        Minimum age bin width in Myr for the continuity SFH.
+    num_age_bins : int
+        Number of age bins for the continuity SFH.
+    fit_params_kwargs : dict[str, Any]
+        Additional keyword arguments forwarded to ``generate_fit_params``.
+    fit_instructions : dict[str, Any] | None
+        An optional complete override for the ``fit_instructions`` passed
+        to Bagpipes. If this is not ``None``, then the parameters
+        `sfh_type`, `min_age_bin`, `num_age_bins`, and `fit_params_kwargs`
+        will be ignored.
+    n_atlas_samples : int
+        The number of models drawn to construct the Bagpipes SED atlas.
+    n_posterior : int
+        The number of posterior samples drawn per spatial bin.
+    remake_atlas : bool
+        If ``True``, regenerate and overwrite an existing matching atlas.
+    atlas_dir : str
+        Optional directory relative to ``paths.root_dir`` for SED atlases.
+    n_cores_atlas : int | None
+        Worker count for atlas generation (inherits ``sed.n_cores`` if
+        ``None``).
+    n_cores_fit : int | None
+        Worker count for per-bin SED fitting (inherits ``sed.n_cores`` if
+        ``None``).
+    """
+
+    sfh_type: str = "continuity"
+    min_age_bin: int | float = 20
+    num_age_bins: int = 5
+    fit_params_kwargs: dict[str, Any] = field(default_factory=dict)
+    fit_instructions: dict[str, Any] | None = None
+    n_atlas_samples: int = 1_000_000
+    n_posterior: int = 500
+    remake_atlas: bool = False
+    atlas_dir: str = ""
+    n_cores_atlas: int | None = None
+    n_cores_fit: int | None = None
+
+    def __post_init__(self) -> None:
+        self.sfh_type = validate_str(
+            self.sfh_type, "sed.bagpipes.sfh_type", allow_empty=False
+        )
+        self.min_age_bin = validate_number(
+            self.min_age_bin, "sed.bagpipes.min_age_bin", strictly_positive=True
+        )
+        self.num_age_bins = validate_int(
+            self.num_age_bins, "sed.bagpipes.num_age_bins", min_value=1
+        )
+        self.fit_params_kwargs = validate_mapping(
+            self.fit_params_kwargs, "sed.bagpipes.fit_params_kwargs"
+        )
+        if self.fit_instructions is not None:
+            self.fit_instructions = validate_mapping(
+                self.fit_instructions, "sed.bagpipes.fit_instructions"
+            )
+        self.n_atlas_samples = validate_int(
+            self.n_atlas_samples,
+            "sed.bagpipes.n_atlas_samples",
+            min_value=1,
+            allow_whole_float=True,
+        )
+        self.n_posterior = validate_int(
+            self.n_posterior, "sed.bagpipes.n_posterior", min_value=1
+        )
+        self.remake_atlas = validate_bool(
+            self.remake_atlas, "sed.bagpipes.remake_atlas"
+        )
+        self.atlas_dir = validate_path_str(self.atlas_dir, "sed.bagpipes.atlas_dir")
+        if self.n_cores_atlas is not None:
+            self.n_cores_atlas = validate_core_spec(
+                self.n_cores_atlas, "sed.bagpipes.n_cores_atlas"
+            )
+        if self.n_cores_fit is not None:
+            self.n_cores_fit = validate_core_spec(
+                self.n_cores_fit, "sed.bagpipes.n_cores_fit"
+            )
+
+    def resolve_inherited(self, default_n_cores: int) -> Self:
+        """
+        Populate unset core counts from the parent ``[sed]`` core budget.
+
+        Parameters
+        ----------
+        default_n_cores : int
+            Inherited CPU core specification from ``sed.n_cores``.
+
+        Returns
+        -------
+        Self
+            The updated `BagpipesConfig` instance.
+        """
+        if self.n_cores_atlas is None:
+            self.n_cores_atlas = default_n_cores
+        if self.n_cores_fit is None:
+            self.n_cores_fit = default_n_cores
+        return self
 
 
 class Bagpipes2D(SEDFitter2D):
@@ -57,11 +181,19 @@ class Bagpipes2D(SEDFitter2D):
         be recreated and overwritten. If ``None`` (default), uses the
         value from ``config`` or defaults to ``False``.
     n_cores : int | None, optional
-        The number of processes to use when generating the model grid or
-        fitting. If set to ``0``, the code will run on a single process.
-        If set to an integer less than 0, this will run on the number of
-        cores returned by `multiprocessing.cpu_count`. If ``None``
-        (default), uses the value from ``config`` or defaults to ``4``.
+        Fallback process count used for both atlas generation and fitting
+        when ``n_cores_atlas`` or ``n_cores_fit`` is not provided.
+    n_cores_atlas : int | None, optional
+        Number of processes for atlas generation. If ``None`` (default),
+        uses ``n_cores`` or
+        ``config.sed.plugins["bagpipes"]["n_cores_atlas"]``.
+    n_cores_fit : int | None, optional
+        Number of processes for per-bin SED fitting. If ``None``
+        (default), uses ``n_cores`` or
+        ``config.sed.plugins["bagpipes"]["n_cores_fit"]``.
+    n_posterior : int | None, optional
+        Number of posterior samples to draw per spatial bin. If ``None``
+        (default), uses ``BagpipesConfig.n_posterior`` (default ``500``).
     overwrite_fit : bool | None, optional
         If ``True``, then any existing posterior distributions and
         output catalogues will be overwritten. If ``None`` (default),
@@ -78,27 +210,78 @@ class Bagpipes2D(SEDFitter2D):
         The directory where model atlases are stored. If ``None``
         (default), uses the value from ``config`` or defaults to
         ``<out_dir>/sed_fitting/pipes/atlases``.
-    seed : int, optional
-        Random seed for sample generation, by default ``2744``.
+    seed : int | None, optional
+        Random seed for sample generation. If ``None`` (default), uses
+        ``config.sed.seed`` (default ``2744``).
     """
 
     fitter_name: str = "bagpipes"
+    config_cls: type[ConfigSection] = BagpipesConfig
+
+    @classmethod
+    def validate_plugin_config(cls, config: WFSSConfig) -> BagpipesConfig:
+        """
+        Validate ``[sed.bagpipes]`` and ``[sampler.bagpipes]`` subtables.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        BagpipesConfig
+            Validated Bagpipes plugin configuration with inherited cores.
+        """
+        BagpipesSamplerConfig.from_dict(config.sampler.plugin_dict("bagpipes"))
+        return BagpipesConfig.from_dict(cls._plugin_subtable(config)).resolve_inherited(
+            config.sed.n_cores
+        )
+
+    def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
+        """
+        Extract `BagpipesTemplateSampler` keyword overrides.
+
+        These keywords are taken from ``[sampler.bagpipes]``.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        dict[str, Any]
+            Dictionary containing ``r_curve`` when configured.
+        """
+        sampler_cfg = BagpipesSamplerConfig.from_dict(
+            config.sampler.plugin_dict("bagpipes")
+        )
+        if sampler_cfg.r_curve is None:
+            return {}
+        r_val = sampler_cfg.r_curve
+        return {
+            "r_curve": r_val if isinstance(r_val, bool) else np.asarray(r_val),
+        }
 
     def __init__(
         self,
         obj_z: float | ArrayLike,
-        config: dict | PathLike | None = None,
+        config: WFSSConfig | Mapping[str, Any] | PathLike | None = None,
         z_range: float | None = None,
         fit_instructions: dict | None = None,
         fit_params_kwargs: dict | None = None,
         n_samples: int | None = None,
         remake_atlas: bool | None = None,
         n_cores: int | None = None,
+        n_cores_atlas: int | None = None,
+        n_cores_fit: int | None = None,
+        n_posterior: int | None = None,
         overwrite_fit: bool | None = None,
         root_dir: PathLike | None = None,
         out_dir: PathLike | None = None,
         atlas_dir: PathLike | None = None,
-        seed: int = 2744,
+        seed: int | None = None,
     ):
         super().__init__(obj_z=obj_z, config=config)
 
@@ -112,40 +295,23 @@ class Bagpipes2D(SEDFitter2D):
 
         self.obj_z = obj_z
 
-        if config is not None:
-            config = self.import_config(config)
-        else:
-            config = {}
+        cfg = load_config(config)
+        sed_cfg = cfg.sed
+        bp_cfg = BagpipesConfig.from_dict(
+            sed_cfg.plugin_dict("bagpipes")
+        ).resolve_inherited(sed_cfg.n_cores)
 
-        # Merge legacy [SED] / [fit_params] / [atlas] tables with unified [sed]
-        # Of course, these can be kept separate if desired
-        config_sed = recursive_merge(
-            config.get("SED", {}),
-            config.get("sed", {}),
-        )
-        config_fit_params = recursive_merge(
-            config.get("fit_params", {}),
-            config_sed,
-        )
-        config_atlas = recursive_merge(
-            config.get("atlas", {}),
-            config_sed,
-        )
-
-        self.z_range = args.get("z_range", config_fit_params.get("z_range", 0.005))
-
-        self.fit_instructions = args.get(
-            "fit_instructions", config.get("fit_instructions")
-        )
+        self.z_range = args.get("z_range", sed_cfg.z_range)
+        self.fit_instructions = args.get("fit_instructions", bp_cfg.fit_instructions)
 
         if self.fit_instructions is None:
-
             merged_fit_params = {
-                "obj_z": config_fit_params.get("obj_z", self.obj_z),
+                **bp_cfg.fit_params_kwargs,
+                "obj_z": self.obj_z,
                 "z_range": self.z_range,
-                "sfh_type": config_fit_params.get("sfh_type", "continuity"),
-                "num_age_bins": config_fit_params.get("num_age_bins", 5),
-                "min_age_bin": config_fit_params.get("min_age_bin", 20),
+                "sfh_type": bp_cfg.sfh_type,
+                "num_age_bins": bp_cfg.num_age_bins,
+                "min_age_bin": bp_cfg.min_age_bin,
             }
             if fit_params_kwargs is not None:
                 merged_fit_params.update(fit_params_kwargs)
@@ -156,37 +322,39 @@ class Bagpipes2D(SEDFitter2D):
 
             self.fit_instructions = generate_fit_params(**merged_fit_params)
 
-        self.n_samples = args.get("n_samples", config_atlas.get("n_samples", 1e6))
-        self.remake_atlas = args.get(
-            "remake_atlas", config_atlas.get("remake_atlas", False)
-        )
-        self.n_cores = args.get(
-            "n_cores",
-            config_atlas.get("n_cores", config_atlas.get("n_cores_atlas", 4)),
-        )
-        self.n_cores_fit = config_atlas.get("n_cores_fit", self.n_cores)
+        self.n_samples = args.get("n_samples", bp_cfg.n_atlas_samples)
+        self.n_posterior = args.get("n_posterior", bp_cfg.n_posterior)
+        self.remake_atlas = args.get("remake_atlas", bp_cfg.remake_atlas)
 
-        self.overwrite_fit = args.get(
-            "overwrite_fit", config_atlas.get("overwrite_fit", False)
-        )
+        if "n_cores" in args:
+            self.n_cores = args.get("n_cores_atlas", args["n_cores"])
+            self.n_cores_fit = args.get("n_cores_fit", args["n_cores"])
+        else:
+            self.n_cores = args.get("n_cores_atlas", bp_cfg.n_cores_atlas)
+            self.n_cores_fit = args.get("n_cores_fit", bp_cfg.n_cores_fit)
 
-        config_files = config.get("files", {})
-        self.root_dir = Path(args.get("root_dir", config_files.get("root_dir", ".")))
-        self.out_dir = self.root_dir / args.get(
-            "out_dir", config_files.get("out_dir", ".")
+        self.overwrite_fit = args.get("overwrite_fit", sed_cfg.overwrite_fit)
+        self.seed = args.get("seed", sed_cfg.seed)
+
+        paths = resolve_paths(
+            cfg,
+            root_dir=args.get("root_dir"),
+            out_dir=args.get("out_dir"),
         )
+        self.root_dir = paths["root_dir"]
+        self.out_dir = paths["out_dir"]
         self.out_dir.mkdir(exist_ok=True, parents=True)
 
         self.pipes_dir = self.out_dir / "sed_fitting" / "pipes"
         self.pipes_dir.mkdir(exist_ok=True, parents=True)
-        atlas_dir = args.get("atlas_dir", config_files.get("atlas_dir", ""))
-        if not atlas_dir:
-            self.atlas_dir = self.pipes_dir / "atlases"
-        else:
-            self.atlas_dir = self.root_dir / atlas_dir
-        self.atlas_dir.mkdir(exist_ok=True, parents=True)
 
-        self.seed = seed
+        eff_atlas = args.get("atlas_dir") if "atlas_dir" in args else bp_cfg.atlas_dir
+        self.atlas_dir = (
+            self.pipes_dir / "atlases"
+            if not eff_atlas
+            else self.root_dir / Path(eff_atlas)
+        )
+        self.atlas_dir.mkdir(exist_ok=True, parents=True)
 
         # Blank parameters until first run
         self.atlas_name = None
@@ -295,7 +463,9 @@ class Bagpipes2D(SEDFitter2D):
         # Allow for method override of existing attributes
         eff_n_samples = self.n_samples if n_samples is None else n_samples
         eff_remake = self.remake_atlas if remake_atlas is None else remake_atlas
-        eff_n_cores = self.n_cores if n_cores_atlas is None else n_cores_atlas
+        eff_n_cores = resolve_n_cores(
+            self.n_cores if n_cores_atlas is None else n_cores_atlas
+        )
 
         if obj_z is not None:
             self.obj_z = obj_z
@@ -406,7 +576,7 @@ class Bagpipes2D(SEDFitter2D):
         # Method-level overrides, as in `gen_atlas`. We should always allow
         # this as an option (not least because I use it a lot for testing)
         eff_overwrite = self.overwrite_fit if overwrite_fit is None else overwrite_fit
-        eff_n_cores = self.n_cores_fit if n_cores is None else n_cores
+        eff_n_cores = resolve_n_cores(self.n_cores_fit if n_cores is None else n_cores)
         eff_z_range = self.z_range if z_range is None else z_range
         eff_instructions = (
             self.fit_instructions
@@ -451,7 +621,7 @@ class Bagpipes2D(SEDFitter2D):
                         parallel=eff_n_cores,
                         redshifts=self.obj_z if obj_z is None else obj_z,
                         redshift_range=eff_z_range,
-                        n_posterior=500,
+                        n_posterior=self.n_posterior,
                     )
 
         self.sed_fit_cat_path = catalogue_out_path
@@ -467,7 +637,8 @@ class Bagpipes2D(SEDFitter2D):
                 "MRSEDFIT": (self.fitter_name, "2D SED fitting backend"),
                 "MRBPRUN": (
                     str(self.run_name),
-                    "The name of the bagpipes run used to generate the prior templates.",
+                    "The name of the bagpipes run used to generate "
+                    "the prior templates.",
                 ),
                 "MRBPFCAT": (
                     str(self.sed_fit_cat_path),
@@ -528,7 +699,7 @@ class Bagpipes2D(SEDFitter2D):
         **kwargs,
     ) -> BagpipesTemplateSampler:
         """
-        Instantiate a `BagpipesTemplateSampler` from Stage 2 posterior outputs.
+        Instantiate a `BagpipesTemplateSampler` from Stage 2 outputs.
 
         Parameters
         ----------

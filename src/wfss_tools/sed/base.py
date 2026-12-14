@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import importlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
 
+from wfss_tools.config import ConfigSection, WFSSConfig, load_config
 from wfss_tools.samplers.base import TemplateSampler
 
 if TYPE_CHECKING:
@@ -58,47 +61,206 @@ class SEDFitter2D:
     ----------
     obj_z : float | ArrayLike
         The redshift of the object to fit.
-    config : dict | PathLike | None, optional
-        Either a dictionary, or a TOML-formatted configuration file
-        containing parameters for the SED fit.
+    config : WFSSConfig | Mapping[str, Any] | PathLike | None, optional
+        A `~wfss_tools.config.WFSSConfig`, a dictionary, or a
+        TOML-formatted configuration file containing parameters for the
+        SED fit.
     **kwargs : dict
         Additional backend-specific keyword arguments.
     """
 
     fitter_name: str = "base"
+    aliases: tuple[str, ...] = ()
+    config_cls: type[ConfigSection] = ConfigSection
+    _registry: dict[str, type[SEDFitter2D]] = {}
+    _builtin_fitters: dict[str, tuple[str, str | None]] = {
+        "bagpipes": ("wfss_tools.sed.bagpipes", "bagpipes"),
+    }
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        name = getattr(cls, "fitter_name", "base")
+        if name != "base":
+            SEDFitter2D._registry[str(name).strip().lower()] = cls
+            for alias in getattr(cls, "aliases", ()):
+                SEDFitter2D._registry[str(alias).strip().lower()] = cls
 
     def __init__(
         self,
         obj_z: float | ArrayLike,
-        config: dict | PathLike | None = None,
+        config: WFSSConfig | Mapping[str, Any] | PathLike | None = None,
         **kwargs,
     ):
         self.obj_z = obj_z
 
-    def import_config(self, config: dict | PathLike) -> dict:
+    def import_config(self, config: WFSSConfig | Mapping | PathLike) -> WFSSConfig:
         """
-        Load a configuration file.
+        Load and normalise a configuration file, mapping, or dataclass.
 
         Parameters
         ----------
-        config : dict or PathLike
-            Either a dictionary, or the TOML-formatted configuration file
-            containing the parameters to use for the fit.
+        config : WFSSConfig, Mapping, or PathLike
+            A `~wfss_tools.config.WFSSConfig`, mapping, or TOML-formatted
+            configuration file containing the parameters to use for the
+            fit.
 
         Returns
         -------
-        dict
-            The parsed configuration dictionary.
+        WFSSConfig
+            The normalised configuration dataclass.
         """
-        if isinstance(config, dict):
-            return config
-        elif isinstance(config, PathLike) or isinstance(config, str):
-            import tomllib
+        return load_config(config)
 
-            with open(config, "rb") as f:
-                return tomllib.load(f)
-        else:
-            raise TypeError("Cannot import config.")
+    @classmethod
+    def _resolve_fitter_cls(cls, method: str) -> type[SEDFitter2D]:
+        """
+        Look up a registered SED fitter class, lazily importing built-ins.
+
+        Parameters
+        ----------
+        method : str
+            Registered fitter identifier or alias (e.g. ``"bagpipes"``).
+
+        Returns
+        -------
+        type of SEDFitter2D
+            The resolved SED fitter class.
+
+        Raises
+        ------
+        ImportError
+            If a built-in fitter's optional dependencies are missing.
+        ValueError
+            If ``method`` is not registered in `SEDFitter2D._registry`.
+        """
+        key = str(method).strip().lower()
+        if key not in cls._registry and key in cls._builtin_fitters:
+            module_path, extra_name = cls._builtin_fitters[key]
+            try:
+                importlib.import_module(module_path)
+            except ImportError as exc:
+                extra_hint = (
+                    " Install the optional dependency with "
+                    f"`pip install wfss-tools[{extra_name}]`."
+                    if extra_name
+                    else ""
+                )
+                raise ImportError(
+                    f"Cannot load `sed.method` '{method}': failed to import "
+                    f"'{module_path}'.{extra_hint}"
+                ) from exc
+        if key not in cls._registry:
+            raise ValueError(
+                f"Unsupported SED fitting method '{method}'. "
+                f"Registered fitters: {sorted(cls._registry.keys())}"
+            )
+        return cls._registry[key]
+
+    @classmethod
+    def _plugin_subtable(cls, config: WFSSConfig) -> dict[str, Any]:
+        """
+        Return the ``[sed.<method>]`` subtable for this fitter or an alias.
+        """
+        method = config.sed.method
+        if method in config.sed.plugins:
+            return config.sed.plugin_dict(method)
+        if cls.fitter_name in config.sed.plugins:
+            return config.sed.plugin_dict(cls.fitter_name)
+        for alias in getattr(cls, "aliases", ()):
+            if alias in config.sed.plugins:
+                return config.sed.plugin_dict(alias)
+        return {}
+
+    @classmethod
+    def validate_plugin_config(cls, config: WFSSConfig) -> ConfigSection:
+        """
+        Validate the plugin-specific ``[sed.<method>]`` config subtable.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        ConfigSection
+            The validated plugin configuration dataclass.
+        """
+        return cls.config_cls.from_dict(cls._plugin_subtable(config))
+
+    @classmethod
+    def _from_config(
+        cls,
+        config: WFSSConfig,
+        obj_z: float | ArrayLike,
+        **kwargs: Any,
+    ) -> Self:
+        """
+        Construct an instance of this fitter subclass from a config.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised configuration dataclass.
+        obj_z : float or ArrayLike
+            Target object redshift.
+        **kwargs : dict, optional
+            Additional fitter-specific constructor overrides.
+
+        Returns
+        -------
+        Self
+            An initialised `SEDFitter2D` subclass instance.
+        """
+        return cls(obj_z=obj_z, config=config, **kwargs)
+
+    @classmethod
+    def from_config(
+        cls,
+        config: WFSSConfig | Mapping[str, Any] | PathLike | str,
+        obj_z: float | ArrayLike,
+        method: str | None = None,
+        **kwargs: Any,
+    ) -> SEDFitter2D:
+        """
+        Construct a registered SED fitter subclass from a configuration.
+
+        Parameters
+        ----------
+        config : WFSSConfig, Mapping, PathLike, or str
+            Configuration dataclass, mapping, or path to a TOML file.
+        obj_z : float or ArrayLike
+            Target object redshift.
+        method : str, optional
+            Explicit fitter identifier overriding ``config.sed.method``.
+        **kwargs : dict, optional
+            Additional keyword arguments forwarded to ``_from_config``.
+
+        Returns
+        -------
+        SEDFitter2D
+            An initialised `SEDFitter2D` subclass instance.
+        """
+        cfg = load_config(config)
+        eff_method = method if method is not None else cfg.sed.method
+        fitter_cls = cls._resolve_fitter_cls(eff_method)
+        return fitter_cls._from_config(cfg, obj_z=obj_z, **kwargs)
+
+    def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
+        """
+        Extract plugin-specific `get_sampler` arguments from ``config``.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        dict[str, Any]
+            Plugin-specific keyword arguments to forward to `get_sampler`.
+        """
+        return {}
 
     def fit(self, binned_data_path: PathLike, **kwargs) -> SEDFitResult:
         """
@@ -181,6 +343,52 @@ class NullSEDFitter(SEDFitter2D):
     """
 
     fitter_name: str = "grizli_empirical"
+    aliases: tuple[str, ...] = ("none", "empirical", "grizli")
+    config_cls: type[ConfigSection] = ConfigSection
+
+    @classmethod
+    def validate_plugin_config(cls, config: WFSSConfig) -> ConfigSection:
+        """
+        Validate ``[sed.<method>]`` and ``[sampler.grizli]`` subtables.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        ConfigSection
+            The validated plugin configuration dataclass.
+        """
+        from wfss_tools.samplers.grizli import GrizliSamplerConfig
+
+        GrizliSamplerConfig.from_dict(config.sampler.plugin_dict("grizli"))
+        return super().validate_plugin_config(config)
+
+    def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
+        """
+        Extract `GrizliTemplateSampler` keyword overrides.
+
+        These keyword arguments are taken from ``[sampler.grizli]`` in the
+        config.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised top-level configuration dataclass.
+
+        Returns
+        -------
+        dict[str, Any]
+            Dictionary containing ``apply_IGM`` from `GrizliSamplerConfig`.
+        """
+        from wfss_tools.samplers.grizli import GrizliSamplerConfig
+
+        sampler_cfg = GrizliSamplerConfig.from_dict(
+            config.sampler.plugin_dict("grizli")
+        )
+        return {"apply_IGM": sampler_cfg.apply_igm}
 
     def fit(self, binned_data_path: PathLike, **kwargs) -> SEDFitResult:
         """

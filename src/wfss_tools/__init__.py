@@ -9,6 +9,8 @@ The package is organised by workflow stage and responsibility:
 
 - ``utils``: Shared instrument-agnostic helpers, miscellaneous
   utility functions, and NumPy JSON serialisation.
+- ``config``: Centralised TOML configuration loading, schema validation,
+  normalisation, and path/CPU core resolution.
 - ``imaging``: Stage 1 image preparation - WCS reprojection, PSF matching
   and ``stpsf`` model generation, spatial/colour binning, file discovery,
   and beam/image alignment (`BeamAligner`).

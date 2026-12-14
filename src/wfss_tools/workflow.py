@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import tomllib
+from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from wfss_tools.config import WFSSConfig, load_config
 from wfss_tools.fitting.multiregion import MultiRegionFit
 from wfss_tools.imaging.aligner import BeamAligner
-from wfss_tools.sed.base import NullSEDFitter, SEDFitResult, SEDFitter2D
+from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
 
 if TYPE_CHECKING:
     from wfss_tools.backends.base import SpectralDataModel
@@ -31,17 +32,19 @@ class MultiRegionManager:
 
     Parameters
     ----------
-    config_path : PathLike
-        The TOML-formatted configuration file containing parameters for
-        the workflow stages.
+    config_path : PathLike | Mapping[str, Any] | WFSSConfig
+        Path to a TOML-formatted configuration file, an in-memory
+        configuration mapping, or a `~wfss_tools.config.WFSSConfig`
+        containing parameters for the workflow stages.
     obj_id : int
         The object ID number to fit.
     obj_z : float
         The redshift of the object to fit.
     sed_fitter : SEDFitter2D | None, optional
         An explicit `~wfss_tools.sed.base.SEDFitter2D` instance. If
-        ``None`` (default), the backend is selected from
-        ``config["sed"]["method"]`` (defaulting to
+        ``None`` (default), the backend is selected via
+        `~wfss_tools.sed.base.SEDFitter2D.from_config` using
+        ``config.sed.method`` (defaulting to
         `~wfss_tools.sed.bagpipes.Bagpipes2D`).
     data_model : SpectralDataModel | None, optional
         An explicit `~wfss_tools.backends.base.SpectralDataModel`
@@ -51,42 +54,25 @@ class MultiRegionManager:
 
     def __init__(
         self,
-        config_path: PathLike,
+        config_path: PathLike | Mapping[str, Any] | WFSSConfig,
         obj_id: int,
         obj_z: float,
         sed_fitter: SEDFitter2D | None = None,
         data_model: SpectralDataModel | None = None,
     ):
-        self.config_path = Path(config_path)
+        self.config_path = (
+            Path(config_path) if isinstance(config_path, (PathLike, str)) else None
+        )
         self.obj_id = obj_id
         self.obj_z = obj_z
         self.data_model = data_model
 
-        with open(self.config_path, "rb") as f:
-            self.config = tomllib.load(f)
+        self.config = load_config(config_path)
 
         if sed_fitter is not None:
             self.sed_fitter = sed_fitter
         else:
-            sed_cfg = self.config.get("sed", self.config.get("SED", {}))
-            method = sed_cfg.get("method", "bagpipes").lower()
-            match method:
-                case "bagpipes":
-                    try:
-                        from wfss_tools.sed.bagpipes import Bagpipes2D
-                    except ImportError as exc:
-                        raise ImportError(
-                            "`bagpipes` and `bagpipes-extended` are required when "
-                            "`sed.method == 'bagpipes'`. Install them with "
-                            "`pip install wfss-tools[bagpipes]`."
-                        ) from exc
-                    self.sed_fitter = Bagpipes2D(obj_z=self.obj_z, config=self.config)
-                case "none" | "empirical" | "grizli":
-                    self.sed_fitter = NullSEDFitter(
-                        obj_z=self.obj_z, config=self.config
-                    )
-                case _:
-                    raise ValueError(f"Unsupported SED fitting method '{method}'.")
+            self.sed_fitter = SEDFitter2D.from_config(self.config, obj_z=self.obj_z)
 
     def run_alignment(self, **kwargs) -> tuple[Path | None, Path]:
         """
@@ -197,6 +183,10 @@ class MultiRegionManager:
                 and grism_fitter.data_model.default_spec_wavs is not None
             ):
                 sampler_kwargs["spec_wavs"] = grism_fitter.data_model.default_spec_wavs
+
+            sampler_kwargs.update(
+                self.sed_fitter.sampler_kwargs_from_config(self.config)
+            )
 
             sampler = self.sed_fitter.get_sampler(
                 fit_result=sed_fit_result,
