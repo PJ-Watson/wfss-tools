@@ -18,6 +18,9 @@ from reproject import reproject_adaptive, reproject_exact, reproject_interp
 from reproject.mosaicking import find_optimal_celestial_wcs
 from scipy import ndimage
 
+from wfss_tools.config import resolve_n_cores
+from wfss_tools.utils import limit_threadpools
+
 if TYPE_CHECKING:
     from grizli.model import BeamCutout
 
@@ -373,6 +376,7 @@ def reproject_image(
     overwrite: bool = False,
     prefix: str = "repr_",
     preliminary_buffer: int | None = 250,
+    n_cores: int | None = None,
     **reproject_kwargs,
 ) -> PathLike:
     """
@@ -414,6 +418,12 @@ def reproject_image(
         For very large images, perform a rough initial crop, padded by
         ``preliminary_buffer``, before the full reprojection. By default,
         this is set to 250 pixels.
+    n_cores : int or None, optional
+        Number of worker cores for reprojection and thread-pool caps when
+        ``parallel`` is not explicitly given in ``reproject_kwargs``.
+        ``1`` disables parallel block processing (``parallel=False``),
+        whereas ``None`` or negative values resolve via
+        `~wfss_tools.config.resolve_n_cores`. By default ``None``.
     **reproject_kwargs : dict, optional
         Additional keyword arguments to pass to the reproject function.
 
@@ -469,12 +479,14 @@ def reproject_image(
                     '"exact".'
                 )
 
-        if "parallel" not in reproject_kwargs.keys():
-            reproject_kwargs["parallel"] = True
+        eff_n_cores = resolve_n_cores(n_cores)
+        if "parallel" not in reproject_kwargs:
+            reproject_kwargs["parallel"] = False if eff_n_cores <= 1 else eff_n_cores
         if "block_size" not in reproject_kwargs.keys():
             reproject_kwargs["block_size"] = "auto"
         if "return_footprint" not in reproject_kwargs.keys():
             reproject_kwargs["return_footprint"] = False
+        thread_cap = 1 if reproject_kwargs.get("parallel") is False else eff_n_cores
 
         with fits.open(input_path) as orig_hdul:
 
@@ -539,68 +551,21 @@ def reproject_image(
             print("About to reproject")
             out_dtype = orig_hdul[input_hdu_index].data.dtype
 
-            repr_output = reproject_fn(
-                # orig_hdul[input_hdu_index],
-                (
-                    (orig_hdul[input_hdu_index].data[crop_slice], orig_wcs[crop_slice])
-                    if preliminary_buffer is not None
-                    else orig_hdul[input_hdu_index]
-                ),
-                output_wcs,
-                shape_out=output_shape,
-                **reproject_kwargs,
-            )
-
-            # from drizzlepac import adrizzle
-            # from grizli import utils as grizli_utils
-
-            # adrizzle.log.setLevel("ERROR")
-            # drizzler = adrizzle.do_driz
-
-            # orig_data = orig_hdul[input_hdu_index].data
-            # orig_wcs = WCS(orig_hdul[input_hdu_index])
-
-            # orig_wcs.pscale = np.abs(grizli_utils.get_wcs_pscale(orig_wcs))
-            # output_wcs.pscale = np.abs(grizli_utils.get_wcs_pscale(output_wcs))
-
-            # print (orig_wcs.pscale, output_wcs.pscale)
-            # # exit()
-
-            # sh = output_shape
-            # outsci = np.zeros(sh, dtype=np.float32)
-            # outwht = np.zeros(sh, dtype=np.float32)
-            # outctx = np.zeros(sh, dtype=np.int32)
-
-            # drizzler(
-            #     # orig_data.astype(np.float32),
-            #     # orig_wcs,
-            #     # np.ones_like(orig_data).astype(np.float32),
-            #     orig_data[crop_slice].astype(np.float32),
-            #     orig_wcs[crop_slice],
-            #     np.ones_like(orig_data[crop_slice]).astype(np.float32),
-            #     output_wcs,
-            #     outsci,
-            #     outwht,
-            #     outctx,
-            #     1.0,
-            #     "cps",
-            #     1,
-            #     wcslin_pscale=orig_wcs.pscale,
-            #     uniqid=1,
-            #     pixfrac=1.0,
-            #     kernel="square",
-            #     fillval="0",
-            #     wcsmap=grizli_utils.WCSMapAll,
-            # )
-
-            # area_ratio = (orig_wcs.pscale / output_wcs.pscale)**2
-
-            # spatial_scale = 1.0
-            # flux_density_scale = spatial_scale**2
-
-            # outsci *= area_ratio * flux_density_scale
-
-            # repr_output = outsci
+            with limit_threadpools(thread_cap):
+                repr_output = reproject_fn(
+                    # orig_hdul[input_hdu_index],
+                    (
+                        (
+                            orig_hdul[input_hdu_index].data[crop_slice],
+                            orig_wcs[crop_slice],
+                        )
+                        if preliminary_buffer is not None
+                        else orig_hdul[input_hdu_index]
+                    ),
+                    output_wcs,
+                    shape_out=output_shape,
+                    **reproject_kwargs,
+                )
 
             # Check if footprint array returned
             if type(repr_output) == tuple:
@@ -1061,6 +1026,7 @@ def align_direct_images(
     subpixel_sampling: int = 5,
     ref_wcs: WCS | None = None,
     ref_shape: tuple[int, int] | None = None,
+    n_cores: int = 1,
 ) -> dict:
     """
     Align a set of images to a reference astrometric frame.
@@ -1106,6 +1072,12 @@ def align_direct_images(
     ref_shape : tuple of int, optional
         Explicit target ``(ny, nx)`` image shape matching ``ref_wcs``, by
         default ``None``.
+    n_cores : int, optional
+        Number of worker cores for exact reprojection and runtime
+        thread-pool limits. ``1`` runs serially (``parallel=False``),
+        values ``> 1`` pass ``parallel=n_cores`` to
+        `reproject.reproject_exact`, and negative values resolve via
+        `~wfss_tools.config.resolve_n_cores`. By default ``1``.
 
     Returns
     -------
@@ -1161,13 +1133,15 @@ def align_direct_images(
     new_info_dict = deepcopy(info_dict)
 
     beam_area = beam_wcs.proj_plane_pixel_area().value
+    eff_n_cores = resolve_n_cores(n_cores)
+    reproject_parallel: bool | int = False if eff_n_cores <= 1 else eff_n_cores
 
     match reproject_method:
         case "exact":
             from reproject import reproject_exact as reproject_fn
 
             reproject_kwargs = dict(
-                parallel=True,
+                parallel=reproject_parallel,
                 block_size="auto",
                 return_footprint=False,
             )
@@ -1180,55 +1154,58 @@ def align_direct_images(
                 "Must be one of 'exact' or 'subpixel'."
             )
 
-    for k, v in info_dict.items():
-        for img_type in ["sci", "var"]:
-            out_file = out_dir / Path(v[img_type]).name
+    with limit_threadpools(eff_n_cores):
+        for k, v in info_dict.items():
+            for img_type in ["sci", "var"]:
+                out_file = out_dir / Path(v[img_type]).name
 
-            if not out_file.is_file() or overwrite:
-                with fits.open(v[img_type]) as orig_hdul:
-                    orig_data = orig_hdul[0].data
-                    orig_header = orig_hdul[0].header.copy()
+                if not out_file.is_file() or overwrite:
+                    with fits.open(v[img_type]) as orig_hdul:
+                        orig_data = orig_hdul[0].data
+                        orig_header = orig_hdul[0].header.copy()
 
-                    if orig_data.dtype not in [np.float32, np.dtype(">f4")]:
-                        orig_data = orig_data.astype(np.float32)
+                        if orig_data.dtype not in [np.float32, np.dtype(">f4")]:
+                            orig_data = orig_data.astype(np.float32)
 
-                    orig_wcs = WCS(orig_header, relax=True)
+                        orig_wcs = WCS(orig_header, relax=True)
 
-                    sly, slx = get_bounding_cutout_slice(
-                        out_wcs=beam_wcs,
-                        out_shape=beam_shape,
-                        in_wcs=orig_wcs,
-                        in_shape=orig_data.shape,
-                        **bounding_cutout_kwargs,
-                    )
-
-                    sub_wcs = orig_wcs.slice([sly, slx])
-
-                    blotted = reproject_fn(
-                        (orig_data[sly, slx], sub_wcs),
-                        beam_wcs,
-                        shape_out=beam_shape,
-                        **reproject_kwargs,
-                    )
-
-                    if reproject_method == "exact":
-                        blotted *= beam_area / (sub_wcs.proj_plane_pixel_area().value)
-
-                    # Replace non-overlapping NaN values with zero
-                    blotted = np.nan_to_num(blotted, nan=0.0)
-
-                    out_header = beam_wcs.to_header()
-                    out_header["EXTEND"] = True
-
-                    new_hdul = fits.HDUList()
-                    new_hdul.append(
-                        fits.PrimaryHDU(
-                            data=blotted.astype(np.float32),
-                            header=out_header,
+                        sly, slx = get_bounding_cutout_slice(
+                            out_wcs=beam_wcs,
+                            out_shape=beam_shape,
+                            in_wcs=orig_wcs,
+                            in_shape=orig_data.shape,
+                            **bounding_cutout_kwargs,
                         )
-                    )
-                    new_hdul.writeto(out_file, overwrite=overwrite)
 
-            new_info_dict[k][img_type] = str(out_file)
+                        sub_wcs = orig_wcs.slice([sly, slx])
+
+                        blotted = reproject_fn(
+                            (orig_data[sly, slx], sub_wcs),
+                            beam_wcs,
+                            shape_out=beam_shape,
+                            **reproject_kwargs,
+                        )
+
+                        if reproject_method == "exact":
+                            blotted *= beam_area / (
+                                sub_wcs.proj_plane_pixel_area().value
+                            )
+
+                        # Replace non-overlapping NaN values with zero
+                        blotted = np.nan_to_num(blotted, nan=0.0)
+
+                        out_header = beam_wcs.to_header()
+                        out_header["EXTEND"] = True
+
+                        new_hdul = fits.HDUList()
+                        new_hdul.append(
+                            fits.PrimaryHDU(
+                                data=blotted.astype(np.float32),
+                                header=out_header,
+                            )
+                        )
+                        new_hdul.writeto(out_file, overwrite=overwrite)
+
+                new_info_dict[k][img_type] = str(out_file)
 
     return new_info_dict

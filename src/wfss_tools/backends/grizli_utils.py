@@ -387,6 +387,7 @@ def gen_psf(
     bounding_cutout_kwargs: dict | None = None,
     reproject_method: str = "exact",
     subpixel_sampling: int = 5,
+    n_cores: int = 1,
     **stpsf_kwargs,
 ) -> dict:
     """
@@ -411,6 +412,12 @@ def gen_psf(
     subpixel_sampling : int, optional
         Subpixel sampling factor used when ``reproject_method="subpixel"``.
         Default is ``5``.
+    n_cores : int, optional
+        Number of worker cores forwarded to
+        :func:`wfss_tools.imaging.psf.gen_stpsf`. ``1`` runs serially,
+        values ``> 1`` enable parallel exact reprojection, and negative
+        values resolve via `~wfss_tools.config.resolve_n_cores`. By default
+        ``1``.
     **stpsf_kwargs : dict
         Additional keyword arguments forwarded to
         :func:`wfss_tools.imaging.psf.gen_stpsf`.
@@ -443,6 +450,7 @@ def gen_psf(
                 bounding_cutout_kwargs=bounding_cutout_kwargs,
                 reproject_method=reproject_method,
                 subpixel_sampling=subpixel_sampling,
+                n_cores=n_cores,
                 **call_kwargs,
             )
 

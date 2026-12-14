@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from astropy.io import fits
 from numpy.typing import ArrayLike
 
-from wfss_tools.config import WFSSConfig, load_config, resolve_paths
+from wfss_tools.config import WFSSConfig, load_config, resolve_n_cores, resolve_paths
 from wfss_tools.imaging.binning import bin_and_save
 from wfss_tools.imaging.reproject import align_direct_images
 from wfss_tools.utils import recursive_merge
@@ -68,13 +68,18 @@ class BeamAligner:
     reproject_method : str | None, optional
         The method used to reproject direct images to the beam WCS. Must
         be one of ``"exact"`` (`reproject.reproject_exact`) or
-        ``"subpixel"`` (`~wfss_tools.imaging.reproject.reproject_subpixel`). If
-        ``None`` (default), uses the value from ``config`` or defaults to
+        ``"subpixel"``
+        (`~wfss_tools.imaging.reproject.reproject_subpixel`). If ``None``
+        (default), uses the value from ``config`` or defaults to
         ``"exact"``.
     subpixel_sampling : int | None, optional
         The subpixel sampling factor to use when
         ``reproject_method="subpixel"``. If ``None`` (default), uses the
         value from ``config`` or defaults to ``5``.
+    n_cores : int | None, optional
+        CPU core budget for Stage 1 direct-image reprojection. If ``None``
+        (default), uses ``config.imaging.n_cores`` (which inherits
+        ``config.resources.n_cores``).
     root_dir : PathLike | None, optional
         The root directory for all input and output files. If ``None``
         (default), uses the value from ``config`` or defaults to
@@ -123,6 +128,7 @@ class BeamAligner:
         binning_kwargs: dict | None = None,
         reproject_method: str | None = None,
         subpixel_sampling: int | None = None,
+        n_cores: int | None = None,
         root_dir: PathLike | None = None,
         out_dir: PathLike | None = None,
         extractions_dir: PathLike | None = None,
@@ -247,6 +253,7 @@ class BeamAligner:
         self.subpixel_sampling = args.get(
             "subpixel_sampling", imaging_cfg.subpixel_sampling
         )
+        self.n_cores = args.get("n_cores", imaging_cfg.n_cores)
         self.bounding_cutout_kwargs = dict(imaging_cfg.bounding_cutout_kwargs)
         self.overwrite_beams = bool(imaging_cfg.overwrite_beams)
         self.overwrite_images = bool(imaging_cfg.overwrite_images)
@@ -438,6 +445,7 @@ class BeamAligner:
         data_model: SpectralDataModel | None = None,
         ref_wcs: WCS | None = None,
         ref_shape: tuple[int, int] | None = None,
+        n_cores: int | None = None,
     ) -> dict:
         """
         Align photometric images to a reference astrometric frame.
@@ -473,6 +481,9 @@ class BeamAligner:
         ref_shape : tuple[int, int] | None, optional
             Explicit target ``(ny, nx)`` shape matching ``ref_wcs``, by
             default ``None``.
+        n_cores : int | None, optional
+            CPU core budget for direct-image reprojection. If ``None``
+            (default), uses ``self.n_cores``.
 
         Returns
         -------
@@ -487,6 +498,7 @@ class BeamAligner:
         eff_bounding = recursive_merge(
             self.bounding_cutout_kwargs, bounding_cutout_kwargs or {}
         )
+        eff_n_cores = resolve_n_cores(self.n_cores if n_cores is None else n_cores)
 
         align_kwargs = dict(
             info_dict=self.info_dict,
@@ -501,6 +513,7 @@ class BeamAligner:
                 if subpixel_sampling is None
                 else subpixel_sampling
             ),
+            n_cores=eff_n_cores,
         )
 
         if eff_wcs is not None and eff_shape is not None:

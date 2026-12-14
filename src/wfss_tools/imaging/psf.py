@@ -33,13 +33,14 @@ except ImportError:
         create_matching_kernel,
     )
 
+from wfss_tools.config import resolve_n_cores
 from wfss_tools.imaging.reproject import (
     gen_new_wcs,
     get_bounding_cutout_slice,
     reproject_image,
     reproject_subpixel,
 )
-from wfss_tools.utils import parse_filter_from_header
+from wfss_tools.utils import limit_threadpools, parse_filter_from_header
 
 __all__ = [
     "match_photutils",
@@ -416,6 +417,7 @@ def gen_stpsf(
     reproject_method: str = "exact",
     subpixel_sampling: int = 5,
     calc_psf_kwargs: dict | None = None,
+    n_cores: int = 1,
 ) -> NDArray[np.float32]:
     """
     Generate a PSF model with ``stpsf`` aligned to a reference WCS.
@@ -480,6 +482,12 @@ def gen_stpsf(
         ``reproject_method="subpixel"``. Default is ``5``.
     calc_psf_kwargs : dict, optional
         Additional keyword arguments forwarded to ``inst.calc_psf``.
+    n_cores : int, optional
+        Number of worker cores for exact reprojection and runtime
+        thread-pool limits. ``1`` runs serially (``parallel=False``),
+        values ``> 1`` pass ``parallel=n_cores`` to
+        `reproject.reproject_exact`, and negative values resolve via
+        `~wfss_tools.config.resolve_n_cores`. By default ``1``.
 
     Returns
     -------
@@ -546,12 +554,15 @@ def gen_stpsf(
     if bounding_cutout_kwargs is None:
         bounding_cutout_kwargs = {}
 
+    eff_n_cores = resolve_n_cores(n_cores)
+    reproject_parallel: bool | int = False if eff_n_cores <= 1 else eff_n_cores
+
     match reproject_method:
         case "exact":
             from reproject import reproject_exact as reproject_fn
 
             reproject_kwargs = dict(
-                parallel=True,
+                parallel=reproject_parallel,
                 block_size="auto",
                 return_footprint=False,
             )
@@ -621,53 +632,54 @@ def gen_stpsf(
         else:
             fov_pixels = int(max(ref_shape) * 2 + 1)
 
-    psf_kwargs = dict(calc_psf_kwargs or {})
-    psf_kwargs.setdefault("fov_pixels", fov_pixels)
-    psf = inst.calc_psf(**psf_kwargs)
+    with limit_threadpools(eff_n_cores):
+        psf_kwargs = dict(calc_psf_kwargs or {})
+        psf_kwargs.setdefault("fov_pixels", fov_pixels)
+        psf = inst.calc_psf(**psf_kwargs)
 
-    if "DET_DIST" in psf:
-        psf_data = psf["DET_DIST"].data
-    elif "DET_SAMP" in psf:
-        psf_data = psf["DET_SAMP"].data
-    else:
-        psf_data = psf[0].data
+        if "DET_DIST" in psf:
+            psf_data = psf["DET_DIST"].data
+        elif "DET_SAMP" in psf:
+            psf_data = psf["DET_SAMP"].data
+        else:
+            psf_data = psf[0].data
 
-    if psf_data.dtype not in [np.float32, np.dtype(">f4")]:
-        psf_data = psf_data.astype(np.float32)
+        if psf_data.dtype not in [np.float32, np.dtype(">f4")]:
+            psf_data = psf_data.astype(np.float32)
 
-    psf_wcs = WCS(naxis=2)
-    psf_wcs.wcs.crpix = (np.asarray(psf_data.shape[::-1]) + 1) / 2
-    psf_wcs.wcs.crval = [float(ra_val), float(dec_val)]
-    rotation_angle_rad = np.radians(float(pa_val) - 360.0)
-    psf_wcs.wcs.cd = (
-        np.array(
-            [
-                [np.cos(rotation_angle_rad), -np.sin(rotation_angle_rad)],
-                [np.sin(rotation_angle_rad), np.cos(rotation_angle_rad)],
-            ]
+        psf_wcs = WCS(naxis=2)
+        psf_wcs.wcs.crpix = (np.asarray(psf_data.shape[::-1]) + 1) / 2
+        psf_wcs.wcs.crval = [float(ra_val), float(dec_val)]
+        rotation_angle_rad = np.radians(float(pa_val) - 360.0)
+        psf_wcs.wcs.cd = (
+            np.array(
+                [
+                    [np.cos(rotation_angle_rad), -np.sin(rotation_angle_rad)],
+                    [np.sin(rotation_angle_rad), np.cos(rotation_angle_rad)],
+                ]
+            )
+            * (inst.pixelscale * u.arcsec).to(u.deg).value
         )
-        * (inst.pixelscale * u.arcsec).to(u.deg).value
-    )
-    psf_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-    psf_wcs.wcs.cunit = ["deg", "deg"]
-    psf_wcs.wcs.set()
+        psf_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        psf_wcs.wcs.cunit = ["deg", "deg"]
+        psf_wcs.wcs.set()
 
-    sly, slx = get_bounding_cutout_slice(
-        out_wcs=ref_wcs,
-        out_shape=ref_shape,
-        in_wcs=psf_wcs,
-        in_shape=psf_data.shape,
-        **bounding_cutout_kwargs,
-    )
+        sly, slx = get_bounding_cutout_slice(
+            out_wcs=ref_wcs,
+            out_shape=ref_shape,
+            in_wcs=psf_wcs,
+            in_shape=psf_data.shape,
+            **bounding_cutout_kwargs,
+        )
 
-    sub_wcs = psf_wcs.slice([sly, slx])
+        sub_wcs = psf_wcs.slice([sly, slx])
 
-    blotted = reproject_fn(
-        (psf_data[sly, slx], sub_wcs),
-        ref_wcs,
-        shape_out=ref_shape,
-        **reproject_kwargs,
-    )
+        blotted = reproject_fn(
+            (psf_data[sly, slx], sub_wcs),
+            ref_wcs,
+            shape_out=ref_shape,
+            **reproject_kwargs,
+        )
 
     if reproject_method == "exact":
         ref_area = ref_wcs.proj_plane_pixel_area().value

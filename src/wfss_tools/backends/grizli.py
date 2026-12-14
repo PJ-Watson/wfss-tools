@@ -8,7 +8,6 @@ regular grizli dispersion model for multiregion fitting.
 from __future__ import annotations
 
 import io
-import multiprocessing
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -33,6 +32,7 @@ from wfss_tools.config import (
     ConfigSection,
     WFSSConfig,
     load_config,
+    resolve_n_cores,
     validate_bool,
     validate_mapping,
     validate_number,
@@ -40,6 +40,7 @@ from wfss_tools.config import (
 from wfss_tools.utils import (
     dumps_numpy_json,
     float_dtype,
+    limit_threadpools,
     loads_numpy_json,
     recursive_merge,
 )
@@ -1303,8 +1304,7 @@ class GrizliBeamBackend(SpectralDataModel):
         again.
         """
 
-        if cpu_count < 0:
-            cpu_count = multiprocessing.cpu_count()
+        cpu_count = resolve_n_cores(cpu_count)
 
         spectra = np.ascontiguousarray(model_spectra, dtype=float_dtype)
         n_regions, n_samples, n_wavs = spectra.shape
@@ -1387,7 +1387,8 @@ class GrizliBeamBackend(SpectralDataModel):
         if n_tmpl_ok > 0:
             # 1 batched GEMM per beam (6 calls total, zero worker thread contention)
             spectra_2d = spectra.reshape(n_regions * n_samples, n_wavs)
-            spec_beams = [spectra_2d @ bd["r_T"] for bd in self._beam_data]
+            with limit_threadpools(cpu_count, user_api="blas"):
+                spec_beams = [spectra_2d @ bd["r_T"] for bd in self._beam_data]
             sivar = self.sivar
 
             def _run_bucket(
@@ -1553,8 +1554,7 @@ class GrizliBeamBackend(SpectralDataModel):
             If ``out.shape`` does not match
             ``(n_regions * n_samples, n_active)``.
         """
-        if cpu_count < 0:
-            cpu_count = multiprocessing.cpu_count()
+        cpu_count = resolve_n_cores(cpu_count)
 
         spectra = np.ascontiguousarray(model_spectra, dtype=float_dtype)
         n_regions, n_samples, n_wavs = spectra.shape
@@ -1568,7 +1568,8 @@ class GrizliBeamBackend(SpectralDataModel):
         self._last_out_key = out_key
 
         spectra_2d = spectra.reshape(n_regions * n_samples, n_wavs)
-        spec_beams = [spectra_2d @ bd["r_T"] for bd in self._beam_data]
+        with limit_threadpools(cpu_count, user_api="blas"):
+            spec_beams = [spectra_2d @ bd["r_T"] for bd in self._beam_data]
 
         if cpu_count <= 1:
             self._run_dense_chunk(
