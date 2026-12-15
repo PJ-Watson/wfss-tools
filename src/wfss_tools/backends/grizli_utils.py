@@ -65,9 +65,6 @@ def cluster_beams_centres(
 
 def gen_stacked_beams(
     mb: str | MultiBeam,
-    pixfrac: float = 1.0,
-    kernel: str = "square",
-    dfillval: float = 0,
     fit_trace_shift: bool = False,
     trace_shift_kwargs: dict | None = None,
     cluster_beams: bool = False,
@@ -87,21 +84,6 @@ def gen_stacked_beams(
     mb : str | `grizli.multifit.MultiBeam`
         The original MultiBeam object, or the location of the
         ``*beams.fits.`` file.
-    pixfrac : float, optional
-        The fraction by which input pixels are “shrunk” before being
-        drizzled onto the output image grid, given as a real number
-        between 0 and 1. This specifies the size of the footprint, or
-        “dropsize”, of a pixel in units of the input pixel size. By
-        default ``pixfrac=1.0``.
-    kernel : str, optional
-        The form of the kernel function used to distribute flux onto the
-        separate output images, by default ``"square"``. The current
-        options are ``"square"``, ``"point"``, ``"turbo"``,
-        ``"gaussian"``, and ``"lanczos3"``.
-    dfillval : float, optional
-        The value to be assigned to output pixels that have zero weight,
-        or that do not receive flux from any input pixels during
-        drizzling. By default this is 0.
     fit_trace_shift : bool, optional
         Fit for a cross-dispersion offset before stacking the beams, using
         `~grizli.multifit.MultiBeam.fit_trace_shift()`. By default

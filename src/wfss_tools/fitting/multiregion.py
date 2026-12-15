@@ -762,7 +762,6 @@ class MultiRegionFit:
         gram_polish: bool = True,
         n_shifted: int = 2,
         n_shifted_samples: int = 1,
-        cache_spec: bool = False,
         checkpoint_interval: int = 1,
         verbose: bool = True,
         logfile: PathLike | None = None,
@@ -866,10 +865,6 @@ class MultiRegionFit:
             The number of samples drawn from each additional region
             (yielding ``n_samples + n_shifted * n_shifted_samples``
             templates per region). By default ``1``.
-        cache_spec : bool, optional
-            Retained for configuration compatibility; template spectra are
-            cached lazily on first use by the sampler. By default
-            ``False``.
         checkpoint_interval : int, optional
             Write progress to ``self.output_table_path`` every
             ``checkpoint_interval`` iterations, by default ``1``.
