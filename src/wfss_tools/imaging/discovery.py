@@ -39,7 +39,6 @@ def parse_images_from_pattern(img_dir: os.PathLike, pattern: str = "*.fits") -> 
     out_dict = {}
     img_dir = Path(img_dir)
     for filepath in img_dir.glob(f"{pattern}"):
-        print(filepath.name)
         hdr = fits.getheader(filepath)
 
         key = f"{hdr["TELESCOP"]}-{hdr["INSTRUME"]}-"
@@ -92,13 +91,11 @@ def find_matches(
 
     img_dir = Path(img_dir)
     kw_names = re.findall(r"\{(.*?)\}", pattern)
-    print(kw_names)
 
     for key, info in info_dict.items():
         eval_kws = {}
         for kw in kw_names:
             eval_kws[kw] = info[kw]
-        print(pattern.format(**eval_kws))
         for i, filepath in enumerate(
             img_dir.glob(
                 pattern.format(**eval_kws),

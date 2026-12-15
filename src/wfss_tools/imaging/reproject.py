@@ -14,7 +14,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs import utils as wcs_utils
 from numba import njit
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 from reproject import reproject_adaptive, reproject_exact, reproject_interp
 from reproject.mosaicking import find_optimal_celestial_wcs
 from scipy import ndimage
@@ -326,8 +326,6 @@ def calc_full_var(
 
                     del exp_hdul[exp_hdu_index].data
 
-                    print("Grown full exp map")
-
                     # Multiplicative factors that have been applied since
                     # the original count-rate images
                     phot_scale = 1.0
@@ -343,14 +341,11 @@ def calc_full_var(
 
                     # "effective_gain" = electrons per DN of the mosaic
                     full_exp *= phot_scale
-                    print("Calculated effective gain")
 
                     # Poisson variance in mosaic DN
                     full_exp /= np.maximum(sci_hdul[sci_hdu_index].data, 0)
                     full_exp = full_exp ** (-1)
                     del sci_hdul[sci_hdu_index].data
-
-                    print("About to open wht")
 
                     with fits.open(wht_path) as wht_hdul:
                         # Original variance from the `wht` image = RNOISE + BACKGROUND
@@ -360,11 +355,9 @@ def calc_full_var(
 
                         new_hdr = sci_hdul[0].header.copy()
 
-                        print("Making HDUList")
                         var_hdul = fits.HDUList(
                             [fits.PrimaryHDU(data=full_exp, header=new_hdr)]
                         )
-                        print("Writing output")
 
                         with atomic_write_path(output_path) as tmp_out:
                             var_hdul.writeto(tmp_out, overwrite=True)
@@ -506,8 +499,6 @@ def reproject_image(
 
         with fits.open(input_path) as orig_hdul:
 
-            print("Opened")
-
             out_hdul = fits.HDUList()
             out_hdr = deepcopy(orig_hdul[input_hdu_index].header)
 
@@ -519,11 +510,8 @@ def reproject_image(
                 hdr_partial = pc_to_cd(hdr_partial)
 
             out_hdr.update(hdr_partial)
-            print("Updated header")
 
-            # print ()
             if preliminary_buffer is not None:
-                print("Using buffer")
                 corners = np.array(
                     [
                         [-preliminary_buffer, -preliminary_buffer],
@@ -537,11 +525,6 @@ def reproject_image(
                 )
 
                 orig_wcs = WCS(orig_hdul[input_hdu_index].header.copy())
-                # # orig_data = orig_hdul[input_hdu_index].data
-                # print (dir(orig_wcs))
-                # print (orig_wcs.array_shape)
-                # # print (getattr(orig_wcs, "naxis1",getattr(orig_wcs, "_naxis1")))
-                # print (orig_hdul[input_hdu_index].data.shape)
 
                 proj_corners = wcs_utils.pixel_to_pixel(
                     output_wcs, orig_wcs, *corners.T
@@ -564,7 +547,6 @@ def reproject_image(
                         ),
                     ),
                 )
-            print("About to reproject")
             out_dtype = orig_hdul[input_hdu_index].data.dtype
 
             with limit_threadpools(thread_cap):

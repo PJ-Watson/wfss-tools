@@ -13,12 +13,9 @@ from typing import Any, Self
 
 import h5py
 import numpy as np
-import scipy.optimize
-import scipy.sparse as sp
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
-from numba import jit
 from numpy.typing import ArrayLike, NDArray
 from tqdm import tqdm
 
@@ -502,8 +499,6 @@ class MultiRegionFit:
                 shape=shape,
             )
         else:
-            import psutil
-
             total_req = int(np.prod(shape)) * np.dtype(float_dtype).itemsize
             if total_req > available_ram_bytes():
                 raise MemoryError(
