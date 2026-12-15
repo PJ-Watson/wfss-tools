@@ -331,13 +331,9 @@ def reproject_and_convolve(
         out_path = out_dir
         if n is not None:
             out_path = out_path / n
-        print(out_path)
-        # if out_path.is_file()
-        # exit()
-        repr_path = reproject_image(
-            o, out_path, new_wcs, new_shape, **reproject_image_kwargs
+        repr_path = Path(
+            reproject_image(o, out_path, new_wcs, new_shape, **reproject_image_kwargs)
         )
-        # exit()
 
         if p is None:
             return_paths.append(None)
@@ -358,6 +354,8 @@ def reproject_and_convolve(
 
                 shutil.copy(repr_path, conv_path)
 
+            if (not save_unconvolved) and (repr_path != conv_path):
+                repr_path.unlink(missing_ok=True)
             return_paths.append(conv_path)
             continue
 
@@ -367,6 +365,7 @@ def reproject_and_convolve(
             )
         else:
             psf_match_kwargs = dict(psf_match_kw or {})
+            psf_match_kwargs.setdefault("oversample", oversample)
             if psf_method == "pypher":
                 kernel = match_pypher(
                     p,
@@ -375,7 +374,6 @@ def reproject_and_convolve(
                     / f"{p.stem}_matched_{psf_target.stem}.fits",
                     **psf_match_kwargs,
                 )
-            # import pypher
             else:
                 kernel = match_photutils(p, psf_target, **psf_match_kwargs)
 
@@ -386,20 +384,14 @@ def reproject_and_convolve(
             print(f"'{conv_path.name}' already exists. Skipping.")
         else:
             with fits.open(repr_path) as repr_hdul:
-
-                # import time
-                # t0 = time.time()
-                # print (t0)
-                # conv_data = convolve(repr_hdul[0].data, kernel)
-                # t1 = time.time()
-                # print (t1-t0)
                 conv_data = conv_fn(repr_hdul[0].data, kernel)
-                # print (time.time()-t1)
                 fits.writeto(
                     conv_path,
                     data=conv_data,
                     header=repr_hdul[0].header,
                 )
+        if (not save_unconvolved) and (repr_path != conv_path):
+            repr_path.unlink(missing_ok=True)
         return_paths.append(conv_path)
 
     return return_paths

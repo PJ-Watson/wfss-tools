@@ -645,8 +645,8 @@ def colour_aggregate(
         Show a comparison of the binned and unbinned data, alongside the
         S/N and bin maps. By default ``False``.
     quiet : bool, optional
-        Print the output of the Voronoi binning procedure, by default
-        ``False``.
+        Suppress progress bar and status messages during colour-space
+        aggregation, by default ``False``.
     mask : ArrayLike | None, optional
         Values in the input signal and noise to mask out, i.e. where
         ``mask==True`` will not be included in the binned data.
@@ -708,7 +708,7 @@ def colour_aggregate(
 
     kd = KDTree(m_C)
 
-    with tqdm(unit=" pixels binned", disable=tqdm_disabled()) as progress:
+    with tqdm(unit=" pixels binned", disable=tqdm_disabled() or quiet) as progress:
 
         while avail_idxs.any():
 
@@ -725,7 +725,8 @@ def colour_aggregate(
                     curr_bin_idxs = [np.argmax(sn_masked)]
                     avail_idxs[curr_bin_idxs] = False
                 except Exception as e:
-                    print(e)
+                    if not quiet:
+                        print(e)
                     break
             if not avail_idxs.any():
                 break
