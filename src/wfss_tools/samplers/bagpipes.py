@@ -29,7 +29,6 @@ from wfss_tools.utils import (
     configure_worker_environment,
     dumps_numpy_json,
     float_dtype,
-    get_mp_context,
     limit_threadpools,
     loads_numpy_json,
 )
@@ -1013,16 +1012,9 @@ class BagpipesTemplateSampler(TemplateSampler):
             `~wfss_tools.utils.get_mp_context`. By default ``None``
             (selects ``"forkserver"`` or ``"spawn"``).
         """
-        eff_cpu_count = resolve_n_cores(cpu_count)
-        if hasattr(self, "_process_pool"):
-            self._process_pool.close()
-            self._process_pool.terminate()
-            del self._process_pool
-
-        ctx = get_mp_context(start_method)
-        self._process_pool = ctx.Pool(
-            processes=eff_cpu_count,
+        super().initialise_process_pool(
+            cpu_count,
+            start_method=start_method,
             initializer=init_bagpipes_spec_gen,
             initargs=(self.fit_instructions, self.veldisp, self.spec_wavs),
         )
-        self._process_pool_size = eff_cpu_count

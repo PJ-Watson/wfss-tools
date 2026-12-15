@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import importlib
 import multiprocessing
 import multiprocessing.pool
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self
 
@@ -72,15 +72,9 @@ class TemplateSampler:
 
     def __del__(self) -> None:
         """
-        Ensure that the Pool is terminated correctly.
+        Ensure that the multiprocessing pool is terminated on deletion.
         """
-
-        if hasattr(self, "_process_pool"):
-            self._process_pool.close()
-            self._process_pool.terminate()
-            del self._process_pool
-        if hasattr(self, "_process_pool_size"):
-            del self._process_pool_size
+        self.close()
 
     def __exit__(
         self,
@@ -103,19 +97,26 @@ class TemplateSampler:
             The traceback object, if an exception occurred within the
             context.
         """
-        self.__del__()
+        self.close()
 
     def close(self) -> None:
         """
-        A method to explicitly destroy the object.
+        Terminate and clean up the multiprocessing pool, if active.
         """
-        self.__del__()
+        if hasattr(self, "_process_pool"):
+            self._process_pool.close()
+            self._process_pool.terminate()
+            del self._process_pool
+        if hasattr(self, "_process_pool_size"):
+            del self._process_pool_size
 
     def initialise_process_pool(
         self,
         cpu_count: int,
         *,
         start_method: str | None = None,
+        initializer: Callable[..., Any] | None = None,
+        initargs: tuple[Any, ...] = (),
     ) -> None:
         """
         Initialise a pool of processes.
@@ -132,16 +133,21 @@ class TemplateSampler:
             Multiprocessing start method passed to
             `~wfss_tools.utils.get_mp_context`. By default ``None``
             (selects ``"forkserver"`` or ``"spawn"``).
+        initializer : Callable or None, optional
+            Optional worker-process initialisation callable forwarded to
+            ``Pool``. By default ``None``.
+        initargs : tuple, optional
+            Positional arguments forwarded to ``initializer`` on each
+            worker startup. By default ``()``.
         """
         eff_cpu_count = resolve_n_cores(cpu_count)
-        if hasattr(self, "_process_pool"):
-            self._process_pool.close()
-            self._process_pool.terminate()
-            del self._process_pool
+        self.close()
 
         ctx = get_mp_context(start_method)
         self._process_pool = ctx.Pool(
             processes=eff_cpu_count,
+            initializer=initializer,
+            initargs=initargs,
         )
         self._process_pool_size = eff_cpu_count
 
@@ -245,6 +251,9 @@ class TemplateSampler:
 
         Raises
         ------
+        ImportError
+            If the built-in sampler module fails to import due to missing
+            optional dependencies.
         ValueError
             If ``group.attrs["sampler_type"]`` is not registered in
             `TemplateSampler._registry`.
