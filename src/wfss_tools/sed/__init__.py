@@ -6,9 +6,17 @@ are only imported on demand, so ``bagpipes`` and future backends such as
 ``CIGALE`` remain optional.
 """
 
-from wfss_tools.sed.base import NullSEDFitter, SEDFitResult, SEDFitter2D
+from wfss_tools.sed.base import (
+    NullSEDFitter,
+    SEDBatchPlan,
+    SEDBatchPreparation,
+    SEDFitResult,
+    SEDFitter2D,
+)
 
 __all__ = [
+    "SEDBatchPlan",
+    "SEDBatchPreparation",
     "SEDFitResult",
     "SEDFitter2D",
     "NullSEDFitter",

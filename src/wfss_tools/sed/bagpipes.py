@@ -1,6 +1,7 @@
 """Stage 2 spatially-resolved 2D SED fitting using `bagpipes`."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from os import PathLike
@@ -30,13 +31,18 @@ from wfss_tools.config import (
     validate_str,
 )
 from wfss_tools.samplers.bagpipes import BagpipesSamplerConfig, BagpipesTemplateSampler
-from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
+from wfss_tools.sed.base import (
+    SEDBatchPlan,
+    SEDBatchPreparation,
+    SEDFitResult,
+    SEDFitter2D,
+)
 from wfss_tools.utils import (
     atomic_copy,
     atomic_write_path,
-    file_lock,
-    limit_threadpools,
 )
+from wfss_tools.utils import available_ram_bytes as get_available_ram_bytes
+from wfss_tools.utils import file_lock, limit_threadpools, redirect_object_logs
 
 __all__ = ["BagpipesConfig", "Bagpipes2D"]
 
@@ -242,6 +248,222 @@ class Bagpipes2D(SEDFitter2D):
         BagpipesSamplerConfig.from_dict(config.sampler.plugin_dict("bagpipes"))
         return BagpipesConfig.from_dict(cls._plugin_subtable(config)).resolve_inherited(
             config.sed.n_cores
+        )
+
+    @classmethod
+    def plan_batch_resources(
+        cls,
+        config: WFSSConfig,
+        *,
+        phase: str = "fit",
+        n_items: int = 1,
+        worker_cap: int | None = None,
+        available_ram_bytes: int | None = None,
+    ) -> SEDBatchPlan:
+        """
+        Plan worker-process and per-worker thread allocation for Stage 2.
+
+        This determines the optical resource allocation for either the
+        construction of a model atlas (CPU-bound), or fitting objects in
+        parallel (RAM-bound).
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised workflow configuration dataclass.
+        phase : {'prepare', 'fit'}, optional
+            The phase of stage 2 being planned (``"prepare"`` for shared
+            atlas generation, ``"fit"`` for per-galaxy catalogue fitting),
+            by default ``"fit"``.
+        n_items : int, optional
+            The number of objects queued, by default ``1``.
+        worker_cap : int | None, optional
+            Optional explicit worker cap from config, by default ``None``.
+        available_ram_bytes : int | None, optional
+            Available RAM in bytes (overriding system detection), by
+            default ``None``.
+
+        Returns
+        -------
+        SEDBatchPlan
+            Planned worker and per-worker core counts, plus an estimate of
+            the peak memory usage.
+
+        Raises
+        ------
+        ValueError
+            If ``phase`` is not ``"prepare"`` or ``"fit"``.
+        """
+        bp_cfg = BagpipesConfig.from_dict(cls._plugin_subtable(config))
+        sed_spec = (
+            config.sed.n_cores
+            if config.sed.n_cores is not None
+            else config.resources.n_cores
+        )
+
+        if phase == "prepare":
+            atlas_spec = (
+                bp_cfg.n_cores_atlas if bp_cfg.n_cores_atlas is not None else sed_spec
+            )
+            total_cores = resolve_n_cores(atlas_spec)
+            return SEDBatchPlan(
+                total_cores=total_cores,
+                n_workers=0 if n_items <= 0 else 1,
+                threads_per_worker=total_cores,
+            )
+
+        if phase == "fit":
+            fit_spec = (
+                bp_cfg.n_cores_fit if bp_cfg.n_cores_fit is not None else sed_spec
+            )
+            total_cores = resolve_n_cores(fit_spec)
+            est_worker_bytes = int(350_000_000 + int(bp_cfg.n_atlas_samples) * 600)
+            if n_items <= 0:
+                return SEDBatchPlan(
+                    total_cores=total_cores,
+                    n_workers=0,
+                    threads_per_worker=total_cores,
+                    estimated_worker_bytes=est_worker_bytes,
+                )
+            if n_items == 1:
+                return SEDBatchPlan(
+                    total_cores=total_cores,
+                    n_workers=1,
+                    threads_per_worker=total_cores,
+                    estimated_worker_bytes=est_worker_bytes,
+                )
+            avail_ram = (
+                get_available_ram_bytes()
+                if available_ram_bytes is None
+                else int(available_ram_bytes)
+            )
+            ram_cap = max(1, int(0.8 * avail_ram) // max(1, est_worker_bytes))
+            limits = [total_cores, n_items, ram_cap]
+            if worker_cap is not None:
+                limits.append(int(worker_cap))
+            n_workers = max(1, min(limits))
+            threads_per_worker = max(1, total_cores // n_workers)
+            return SEDBatchPlan(
+                total_cores=total_cores,
+                n_workers=n_workers,
+                threads_per_worker=threads_per_worker,
+                estimated_worker_bytes=est_worker_bytes,
+            )
+
+        raise ValueError(
+            f"Unknown Stage 2 phase {phase!r}. Expected 'prepare' or 'fit'."
+        )
+
+    @classmethod
+    def apply_worker_core_budget(
+        cls,
+        cfg_dict: dict[str, Any],
+        n_cores: int,
+        **overrides: Any,
+    ) -> dict[str, Any]:
+        """
+        Apply Stage 2 core limits and plugin overrides to a config dict.
+
+        In this case, the per-worker cores and optional ``remake_atlas``
+        are propagated into ``[sed.bagpipes]``.
+
+        Parameters
+        ----------
+        cfg_dict : dict[str, Any]
+            A mutable deep-copied serialised `WFSSConfig` dictionary.
+        n_cores : int
+            The CPU core count assigned to this worker.
+        **overrides : Any, optional
+            Supports ``remake_atlas`` boolean overrides.
+
+        Returns
+        -------
+        dict[str, Any]
+            The updated configuration dictionary.
+        """
+        super().apply_worker_core_budget(cfg_dict, n_cores)
+        bp_dict = cfg_dict["sed"].setdefault("bagpipes", {})
+        if isinstance(bp_dict, dict):
+            bp_dict["n_cores_fit"] = int(n_cores)
+            bp_dict["n_cores_atlas"] = int(n_cores)
+            if overrides.get("remake_atlas") is not None:
+                bp_dict["remake_atlas"] = bool(overrides["remake_atlas"])
+        return cfg_dict
+
+    @classmethod
+    def prepare_batch(
+        cls,
+        config: WFSSConfig,
+        targets: Sequence[tuple[int, float, Path, Path | None]],
+        *,
+        n_cores: int,
+        log_to_file: bool = False,
+        fail_fast: bool = False,
+    ) -> SEDBatchPreparation:
+        """
+        Execute optional Stage 2 preparation before per-galaxy fitting.
+
+        This builds all unique shared Bagpipes model atlases across a
+        batch of objects.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            The normalised configuration dataclass.
+        targets : Sequence[tuple[int, float, Path, Path | None]]
+            Active targets, written as
+            ``(obj_id, obj_z, binned_data_path, log_path)``.
+        n_cores : int
+            The CPU core budget allocated to the preparation phase.
+        log_to_file : bool, optional
+            Whether per-galaxy logs are routed to ``log_path``, by default
+            ``False``.
+        fail_fast : bool, optional
+            If ``True``, raise errors immediately on the first atlas
+            preparation failure, by default ``False``.
+
+        Returns
+        -------
+        SEDBatchPreparation
+            Built atlas paths, ``{"remake_atlas": False}`` worker override,
+            and any captured per-galaxy errors.
+        """
+        built_atlases: list[Path] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        errors: dict[int, Exception] = {}
+
+        for obj_id, obj_z, binned_data_path, log_path in targets:
+            try:
+                phot_cat = Table.read(binned_data_path, hdu="PHOT_CAT")
+                filt_names = tuple(
+                    col.removesuffix("_var")
+                    for col in phot_cat.colnames
+                    if col.endswith("_var")
+                )
+                fitter = cls(obj_z=obj_z, config=config)
+                fitter.load_filters_from_names(filter_names=list(filt_names))
+                z_spec = fitter.fit_instructions["redshift"]
+                z_key = tuple(float(v) for v in np.atleast_1d(z_spec).ravel().tolist())
+                key = (z_key, int(fitter.n_samples), filt_names)
+                if key not in seen_keys:
+                    ctx = (
+                        redirect_object_logs(log_path)
+                        if log_to_file and log_path is not None
+                        else nullcontext()
+                    )
+                    with ctx:
+                        atlas_path = fitter.gen_atlas(n_cores_atlas=n_cores)
+                    seen_keys.add(key)
+                    built_atlases.append(atlas_path)
+            except Exception as exc:
+                errors[obj_id] = exc
+                if fail_fast:
+                    raise
+
+        return SEDBatchPreparation(
+            artefacts=built_atlases,
+            worker_overrides={"remake_atlas": False},
+            errors=errors,
         )
 
     def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
@@ -477,11 +699,13 @@ class Bagpipes2D(SEDFitter2D):
             self.obj_z = obj_z
 
         if atlas_name is None:
-            self.atlas_name = (
-                f"z_{self.fit_instructions['redshift'][0]}_"
-                f"{self.fit_instructions['redshift'][-1]}_"
-                f"{eff_n_samples:.2E}"
-            )
+            redshift_spec = self.fit_instructions["redshift"]
+            if np.ndim(redshift_spec) == 0:
+                z_lo = z_hi = float(redshift_spec)
+            else:
+                z_lo = redshift_spec[0]
+                z_hi = redshift_spec[-1]
+            self.atlas_name = f"z_{z_lo}_{z_hi}_{eff_n_samples:.2E}"
         else:
             self.atlas_name = atlas_name
         self.atlas_path = self.atlas_dir / f"{self.atlas_name}.hdf5"

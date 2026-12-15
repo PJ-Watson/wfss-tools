@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
@@ -12,13 +12,70 @@ from typing import TYPE_CHECKING, Any, Self
 import numpy as np
 from numpy.typing import ArrayLike
 
-from wfss_tools.config import ConfigSection, WFSSConfig, load_config
+from wfss_tools.config import (
+    ConfigSection,
+    WFSSConfig,
+    load_config,
+    resolve_n_cores,
+)
 from wfss_tools.samplers.base import TemplateSampler
 
 if TYPE_CHECKING:
     from wfss_tools.samplers.grizli import GrizliTemplateSampler
 
-__all__ = ["SEDFitResult", "SEDFitter2D", "NullSEDFitter"]
+__all__ = [
+    "SEDBatchPlan",
+    "SEDBatchPreparation",
+    "SEDFitResult",
+    "SEDFitter2D",
+    "NullSEDFitter",
+]
+
+
+@dataclass(frozen=True)
+class SEDBatchPlan:
+    """
+    Plugin-determined worker and thread allocation for one Stage 2 phase.
+
+    Attributes
+    ----------
+    total_cores : int
+        Resolved total CPU core budget for this SED phase.
+    n_workers : int
+        Number of parallel galaxy worker processes to spawn.
+    threads_per_worker : int
+        CPU cores/threads assigned to each worker process.
+    estimated_worker_bytes : int
+        Estimated peak memory footprint per worker in bytes (``0`` if
+        unbounded by memory).
+    """
+
+    total_cores: int
+    n_workers: int
+    threads_per_worker: int
+    estimated_worker_bytes: int = 0
+
+
+@dataclass
+class SEDBatchPreparation:
+    """
+    The outputs returned by a fitter's ``prepare_batch`` pre-build hook.
+
+    Attributes
+    ----------
+    artefacts : list[Path]
+        Shared files generated or verified during preparation (e.g.
+        pre-built model atlases).
+    worker_overrides : dict[str, Any]
+        Plugin keyword overrides forwarded to ``apply_worker_core_budget``
+        for subsequent Stage 2b worker execution.
+    errors : dict[int, Exception]
+        Per-galaxy exceptions captured during non-fail-fast preparation.
+    """
+
+    artefacts: list[Path] = field(default_factory=list)
+    worker_overrides: dict[str, Any] = field(default_factory=dict)
+    errors: dict[int, Exception] = field(default_factory=dict)
 
 
 @dataclass
@@ -72,6 +129,7 @@ class SEDFitter2D:
     fitter_name: str = "base"
     aliases: tuple[str, ...] = ()
     config_cls: type[ConfigSection] = ConfigSection
+    prefers_all_cores: bool = False
     _registry: dict[str, type[SEDFitter2D]] = {}
     _builtin_fitters: dict[str, tuple[str, str | None]] = {
         "bagpipes": ("wfss_tools.sed.bagpipes", "bagpipes"),
@@ -246,6 +304,211 @@ class SEDFitter2D:
         fitter_cls = cls._resolve_fitter_cls(eff_method)
         return fitter_cls._from_config(cfg, obj_z=obj_z, **kwargs)
 
+    @classmethod
+    def plan_batch_resources(
+        cls,
+        config: WFSSConfig,
+        *,
+        phase: str = "fit",
+        n_items: int = 1,
+        worker_cap: int | None = None,
+        available_ram_bytes: int | None = None,
+    ) -> SEDBatchPlan:
+        """
+        Plan worker-process and per-worker thread allocation for Stage 2.
+
+        Subclasses can override this hook to implement fitter-specific
+        memory bounds (e.g. shared model atlases) or force all-core
+        single-worker execution via ``prefers_all_cores = True`` (e.g.
+        self-contained modelling and fitting codes like CIGALE).
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            The normalised workflow configuration dataclass.
+        phase : {'prepare', 'fit'}, optional
+            The phase of Stage 2 being planned, by default ``"fit"``.
+        n_items : int, optional
+            The number of objects queued for fitting, by default ``1``.
+        worker_cap : int | None, optional
+            An optional upper bound combining ``resources.max_workers`` and
+            ``sed.n_workers``, by default ``None``.
+        available_ram_bytes : int | None, optional
+            The available RAM in bytes, used for allocating resources when
+            processes are heavily memory-bound, by default ``None``.
+
+        Returns
+        -------
+        SEDBatchPlan
+            The planned worker and per-worker core allocation.
+
+        Raises
+        ------
+        ValueError
+            If ``phase`` is not ``"prepare"`` or ``"fit"``.
+        """
+        del available_ram_bytes
+        core_spec = (
+            config.sed.n_cores
+            if config.sed.n_cores is not None
+            else config.resources.n_cores
+        )
+        total_cores = resolve_n_cores(core_spec)
+
+        if phase == "prepare":
+            return SEDBatchPlan(
+                total_cores=total_cores,
+                n_workers=0 if n_items <= 0 else 1,
+                threads_per_worker=total_cores,
+            )
+
+        if phase == "fit":
+            if n_items <= 0:
+                return SEDBatchPlan(
+                    total_cores=total_cores,
+                    n_workers=0,
+                    threads_per_worker=total_cores,
+                )
+            if n_items == 1 or cls.prefers_all_cores:
+                return SEDBatchPlan(
+                    total_cores=total_cores,
+                    n_workers=1,
+                    threads_per_worker=total_cores,
+                )
+            limits = [total_cores, n_items]
+            if worker_cap is not None:
+                limits.append(int(worker_cap))
+            n_workers = max(1, min(limits))
+            threads_per_worker = max(1, total_cores // n_workers)
+            return SEDBatchPlan(
+                total_cores=total_cores,
+                n_workers=n_workers,
+                threads_per_worker=threads_per_worker,
+            )
+
+        raise ValueError(
+            f"Unknown Stage 2 phase {phase!r}. Expected 'prepare' or 'fit'."
+        )
+
+    @classmethod
+    def apply_worker_core_budget(
+        cls,
+        cfg_dict: dict[str, Any],
+        n_cores: int,
+        **overrides: Any,
+    ) -> dict[str, Any]:
+        """
+        Apply Stage 2 core limits and plugin overrides to a config dict.
+
+        Parameters
+        ----------
+        cfg_dict : dict[str, Any]
+            A mutable deep-copied serialised `WFSSConfig` dictionary.
+        n_cores : int
+            The CPU core/thread budget allocated to one worker.
+        **overrides : Any, optional
+            Any plugin-specific overrides forwarded from `prepare_batch`.
+
+        Returns
+        -------
+        dict[str, Any]
+            The updated configuration dictionary.
+        """
+        del overrides
+        cfg_dict.setdefault("resources", {})["n_cores"] = int(n_cores)
+        cfg_dict.setdefault("sed", {})["n_cores"] = int(n_cores)
+        return cfg_dict
+
+    @classmethod
+    def prepare_batch(
+        cls,
+        config: WFSSConfig,
+        targets: Sequence[tuple[int, float, Path, Path | None]],
+        *,
+        n_cores: int,
+        log_to_file: bool = False,
+        fail_fast: bool = False,
+    ) -> SEDBatchPreparation:
+        """
+        Execute optional Stage 2 preparation before per-galaxy fitting.
+
+        Not all fitters require this phase, which typically requires
+        building a large shared grid of models. In that case, the fitter
+        should inherit this default implementation, which returns an empty
+        `SEDBatchPreparation` dataclass.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            The normalised configuration dataclass.
+        targets : Sequence[tuple[int, float, Path, Path | None]]
+            Active targets, written as
+            ``(obj_id, obj_z, binned_data_path, log_path)``.
+        n_cores : int
+            The CPU core budget allocated to the preparation phase.
+        log_to_file : bool, optional
+            Whether per-galaxy logs are routed to ``log_path``, by default
+            ``False``.
+        fail_fast : bool, optional
+            If ``True``, raise errors immediately on the first preparation
+            failure, by default ``False``.
+
+        Returns
+        -------
+        SEDBatchPreparation
+            All generated artefact paths, worker overrides, and any
+            captured errors.
+        """
+        del config, targets, n_cores, log_to_file, fail_fast
+        return SEDBatchPreparation()
+
+    @classmethod
+    def fit_batch(
+        cls,
+        config: WFSSConfig,
+        targets: Sequence[tuple[int, float, Path, Path | None]],
+        *,
+        n_cores: int,
+        log_to_file: bool = False,
+        fail_fast: bool = False,
+        **kwargs: Any,
+    ) -> dict[int, SEDFitResult] | None:
+        """
+        Optional hook for running Stage 2 on all targets in one joint call.
+
+        Returns ``None`` by default so `BatchMultiRegionManager` dispatches
+        `SEDFitter2D.fit()` per galaxy. Fitters that build and evaluate one
+        shared catalogue (e.g. the most efficient way of running CIGALE)
+        may override this to return a mapping of
+        ``{obj_id: SEDFitResult}``.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised worker/stage configuration dataclass.
+        targets : Sequence[tuple[int, float, Path, Path | None]]
+            Active targets, written as
+            ``(obj_id, obj_z, binned_data_path, log_path)``.
+        n_cores : int
+            Total CPU core budget allocated to the batch fit.
+        log_to_file : bool, optional
+            Whether per-galaxy logs are routed to ``log_path``, by default
+            ``False``.
+        fail_fast : bool, optional
+            If ``True``, raise errors immediately on the first preparation
+            failure, by default ``False``.
+        **kwargs : Any, optional
+            Any additional Stage 2 keyword arguments.
+
+        Returns
+        -------
+        dict[int, SEDFitResult] | None
+            Per-galaxy fit results if handled jointly, or ``None`` to use
+            per-galaxy dispatch.
+        """
+        del config, targets, n_cores, log_to_file, fail_fast, kwargs
+        return None
+
     def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
         """
         Extract plugin-specific `get_sampler` arguments from ``config``.
@@ -345,6 +608,7 @@ class NullSEDFitter(SEDFitter2D):
     fitter_name: str = "grizli_empirical"
     aliases: tuple[str, ...] = ("none", "empirical", "grizli")
     config_cls: type[ConfigSection] = ConfigSection
+    prefers_all_cores: bool = True
 
     @classmethod
     def validate_plugin_config(cls, config: WFSSConfig) -> ConfigSection:
