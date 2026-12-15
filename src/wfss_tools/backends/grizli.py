@@ -651,7 +651,7 @@ class GrizliBeamBackend(SpectralDataModel):
             If ``beams`` is ``None`` or points to a non-existent file.
         """
         cfg = load_config(config)
-        grizli_cfg = cls.config_cls.from_dict(cfg.backend.plugin_dict(cls.backend_type))
+        grizli_cfg = cfg.backend.plugin_config(cls.backend_type, cls.config_cls)
 
         field_name = cfg.workflow.field_name
         eff_mb_kwargs: dict[str, Any] = {}

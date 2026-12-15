@@ -151,24 +151,6 @@ class SEDFitter2D:
     ):
         self.obj_z = obj_z
 
-    def import_config(self, config: WFSSConfig | Mapping | PathLike) -> WFSSConfig:
-        """
-        Load and normalise a configuration file, mapping, or dataclass.
-
-        Parameters
-        ----------
-        config : WFSSConfig, Mapping, or PathLike
-            A `~wfss_tools.config.WFSSConfig`, mapping, or TOML-formatted
-            configuration file containing the parameters to use for the
-            fit.
-
-        Returns
-        -------
-        WFSSConfig
-            The normalised configuration dataclass.
-        """
-        return load_config(config)
-
     @classmethod
     def _resolve_fitter_cls(cls, method: str) -> type[SEDFitter2D]:
         """
@@ -627,7 +609,7 @@ class NullSEDFitter(SEDFitter2D):
         """
         from wfss_tools.samplers.grizli import GrizliSamplerConfig
 
-        GrizliSamplerConfig.from_dict(config.sampler.plugin_dict("grizli"))
+        config.sampler.plugin_config("grizli", GrizliSamplerConfig)
         return super().validate_plugin_config(config)
 
     def sampler_kwargs_from_config(self, config: WFSSConfig) -> dict[str, Any]:
@@ -649,9 +631,7 @@ class NullSEDFitter(SEDFitter2D):
         """
         from wfss_tools.samplers.grizli import GrizliSamplerConfig
 
-        sampler_cfg = GrizliSamplerConfig.from_dict(
-            config.sampler.plugin_dict("grizli")
-        )
+        sampler_cfg = config.sampler.plugin_config("grizli", GrizliSamplerConfig)
         return {"apply_IGM": sampler_cfg.apply_igm}
 
     def fit(self, binned_data_path: PathLike, **kwargs) -> SEDFitResult:

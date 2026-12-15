@@ -43,24 +43,6 @@ __all__ = [
 ]
 
 
-def _resolve_cpu_count(cpu_count: int) -> int:
-    """
-    Resolve the number of CPUs (processes) to use.
-
-    Parameters
-    ----------
-    cpu_count : int
-        Requested number of CPUs. Values less than ``0`` resolve to
-        the available process CPU affinity count.
-
-    Returns
-    -------
-    int
-        A positive integer CPU count (at least ``1``).
-    """
-    return resolve_n_cores(cpu_count)
-
-
 def _safe_invert(
     matrix: NDArray[np.floating], rcond: float = 1e-12
 ) -> NDArray[np.floating]:
@@ -901,11 +883,11 @@ class MultiRegionFit:
 
         eff_logfile = Path(logfile) if logfile is not None else None
         self.obj_z = float(z)
-        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        eff_cpu_count = resolve_n_cores(cpu_count)
         eff_nnls_threads = (
             min(eff_cpu_count, 8)
             if nnls_threads is None
-            else _resolve_cpu_count(nnls_threads)
+            else resolve_n_cores(nnls_threads)
         )
 
         nnls_iters_arr = np.atleast_1d(nnls_iters).astype(int)
@@ -1656,7 +1638,7 @@ class MultiRegionFit:
         Path
             The path to the written stacked FITS file.
         """
-        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        eff_cpu_count = resolve_n_cores(cpu_count)
         with limit_threadpools(eff_cpu_count):
             self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 
@@ -1755,7 +1737,7 @@ class MultiRegionFit:
             The path to the generated ``*.line.fits`` file, or ``None`` if
             no lines fell within the grism wavelength coverage.
         """
-        eff_cpu_count = _resolve_cpu_count(cpu_count)
+        eff_cpu_count = resolve_n_cores(cpu_count)
         with limit_threadpools(eff_cpu_count):
             self._ensure_backend_prepared(run_qc=False, memmap=memmap)
 

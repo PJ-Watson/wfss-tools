@@ -245,7 +245,7 @@ class Bagpipes2D(SEDFitter2D):
         BagpipesConfig
             Validated Bagpipes plugin configuration with inherited cores.
         """
-        BagpipesSamplerConfig.from_dict(config.sampler.plugin_dict("bagpipes"))
+        config.sampler.plugin_config("bagpipes", BagpipesSamplerConfig)
         return BagpipesConfig.from_dict(cls._plugin_subtable(config)).resolve_inherited(
             config.sed.n_cores
         )
@@ -482,9 +482,7 @@ class Bagpipes2D(SEDFitter2D):
         dict[str, Any]
             Dictionary containing ``r_curve`` when configured.
         """
-        sampler_cfg = BagpipesSamplerConfig.from_dict(
-            config.sampler.plugin_dict("bagpipes")
-        )
+        sampler_cfg = config.sampler.plugin_config("bagpipes", BagpipesSamplerConfig)
         if sampler_cfg.r_curve is None:
             return {}
         r_val = sampler_cfg.r_curve
@@ -513,24 +511,20 @@ class Bagpipes2D(SEDFitter2D):
     ):
         super().__init__(obj_z=obj_z, config=config)
 
-        args = dict(locals())
-        args.pop("self", None)
-        args.pop("config", None)
-
-        for k, v in args.copy().items():
-            if v is None:
-                args.pop(k)
-
         self.obj_z = obj_z
 
         cfg = load_config(config)
         sed_cfg = cfg.sed
-        bp_cfg = BagpipesConfig.from_dict(
-            sed_cfg.plugin_dict("bagpipes")
-        ).resolve_inherited(sed_cfg.n_cores)
+        bp_cfg = sed_cfg.plugin_config("bagpipes", BagpipesConfig).resolve_inherited(
+            sed_cfg.n_cores
+        )
 
-        self.z_range = args.get("z_range", sed_cfg.z_range)
-        self.fit_instructions = args.get("fit_instructions", bp_cfg.fit_instructions)
+        self.z_range = z_range if z_range is not None else sed_cfg.z_range
+        self.fit_instructions = (
+            fit_instructions
+            if fit_instructions is not None
+            else bp_cfg.fit_instructions
+        )
 
         if self.fit_instructions is None:
             merged_fit_params = {
@@ -544,31 +538,37 @@ class Bagpipes2D(SEDFitter2D):
             if fit_params_kwargs is not None:
                 merged_fit_params.update(fit_params_kwargs)
 
-            for k in list(merged_fit_params.keys()):
-                if args.get(k) is not None:
-                    merged_fit_params[k] = args[k]
+            merged_fit_params["obj_z"] = self.obj_z
+            if z_range is not None:
+                merged_fit_params["z_range"] = z_range
 
             self.fit_instructions = generate_fit_params(**merged_fit_params)
 
-        self.n_samples = args.get("n_samples", bp_cfg.n_atlas_samples)
-        self.n_posterior = args.get("n_posterior", bp_cfg.n_posterior)
-        self.remake_atlas = args.get("remake_atlas", bp_cfg.remake_atlas)
-
-        if "n_cores" in args:
-            self.n_cores = args.get("n_cores_atlas", args["n_cores"])
-            self.n_cores_fit = args.get("n_cores_fit", args["n_cores"])
-        else:
-            self.n_cores = args.get("n_cores_atlas", bp_cfg.n_cores_atlas)
-            self.n_cores_fit = args.get("n_cores_fit", bp_cfg.n_cores_fit)
-
-        self.overwrite_fit = args.get("overwrite_fit", sed_cfg.overwrite_fit)
-        self.seed = args.get("seed", sed_cfg.seed)
-
-        paths = resolve_paths(
-            cfg,
-            root_dir=args.get("root_dir"),
-            out_dir=args.get("out_dir"),
+        self.n_samples = n_samples if n_samples is not None else bp_cfg.n_atlas_samples
+        self.n_posterior = (
+            n_posterior if n_posterior is not None else bp_cfg.n_posterior
         )
+        self.remake_atlas = (
+            remake_atlas if remake_atlas is not None else bp_cfg.remake_atlas
+        )
+
+        if n_cores is not None:
+            self.n_cores = n_cores_atlas if n_cores_atlas is not None else n_cores
+            self.n_cores_fit = n_cores_fit if n_cores_fit is not None else n_cores
+        else:
+            self.n_cores = (
+                n_cores_atlas if n_cores_atlas is not None else bp_cfg.n_cores_atlas
+            )
+            self.n_cores_fit = (
+                n_cores_fit if n_cores_fit is not None else bp_cfg.n_cores_fit
+            )
+
+        self.overwrite_fit = (
+            overwrite_fit if overwrite_fit is not None else sed_cfg.overwrite_fit
+        )
+        self.seed = seed if seed is not None else sed_cfg.seed
+
+        paths = resolve_paths(cfg, root_dir=root_dir, out_dir=out_dir)
         self.root_dir = paths["root_dir"]
         self.out_dir = paths["out_dir"]
         self.out_dir.mkdir(exist_ok=True, parents=True)
@@ -576,7 +576,7 @@ class Bagpipes2D(SEDFitter2D):
         self.pipes_dir = (self.out_dir / "sed_fitting" / "pipes").resolve()
         self.pipes_dir.mkdir(exist_ok=True, parents=True)
 
-        eff_atlas = args.get("atlas_dir") if "atlas_dir" in args else bp_cfg.atlas_dir
+        eff_atlas = atlas_dir if atlas_dir is not None else bp_cfg.atlas_dir
         self.atlas_dir = (
             self.pipes_dir / "atlases"
             if not eff_atlas

@@ -518,7 +518,7 @@ class SpectralDataModel(ABC):
         ConfigSection
             The validated plugin configuration dataclass.
         """
-        return cls.config_cls.from_dict(config.backend.plugin_dict(cls.backend_type))
+        return config.backend.plugin_config(cls.backend_type, cls.config_cls)
 
     @classmethod
     def warmup_cache(cls) -> list[str]:

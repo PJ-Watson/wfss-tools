@@ -139,26 +139,12 @@ class BeamAligner:
         seg_map: ArrayLike | PathLike | None = None,
         run_all: bool = False,
     ):
-        args = dict(locals())
-        args.pop("self", None)
-        args.pop("config", None)
-        args.pop("run_all", None)
-        args.pop("data_model", None)
-        args.pop("ref_wcs", None)
-        args.pop("ref_shape", None)
-        args.pop("seg_map", None)
-
         self.data_model = data_model
         self.ref_wcs = ref_wcs
         self.ref_shape = (
             tuple(int(s) for s in ref_shape) if ref_shape is not None else None
         )
         self.seg_map = seg_map
-
-        for k, v in args.copy().items():
-            if v is None:
-                args.pop(k)
-
         self.obj_id = obj_id
 
         cfg = load_config(config)
@@ -166,10 +152,10 @@ class BeamAligner:
 
         paths = resolve_paths(
             cfg,
-            root_dir=args.get("root_dir"),
-            out_dir=args.get("out_dir"),
-            extractions_dir=args.get("extractions_dir"),
-            binned_data_dir=args.get("binned_data_dir"),
+            root_dir=root_dir,
+            out_dir=out_dir,
+            extractions_dir=extractions_dir,
+            binned_data_dir=binned_data_dir,
         )
         self.root_dir = paths["root_dir"]
         self.out_dir = paths["out_dir"]
@@ -179,17 +165,18 @@ class BeamAligner:
         self.binned_data_dir = paths["binned_data_dir"]
         self.binned_data_dir.mkdir(exist_ok=True, parents=True)
 
-        raw_info_dict = args.get("info_dict")
-        if isinstance(raw_info_dict, Mapping):
-            self.info_dict = self.import_info_dict(dict(raw_info_dict))
-        elif isinstance(raw_info_dict, (str, PathLike)):
-            self.info_dict = self.import_info_dict(raw_info_dict)
+        if isinstance(info_dict, Mapping):
+            self.info_dict = self.import_info_dict(dict(info_dict))
+        elif isinstance(info_dict, (str, PathLike)):
+            self.info_dict = self.import_info_dict(info_dict)
         elif cfg.paths.info_dict:
             self.info_dict = self.import_info_dict(cfg.paths.info_dict)
         else:
             raise ValueError("`info_dict` is not present in the supplied config file.")
 
-        self.field_name = args.get("field_name", cfg.workflow.field_name)
+        self.field_name = (
+            field_name if field_name is not None else cfg.workflow.field_name
+        )
         if not self.field_name and self.data_model is None and self.ref_wcs is None:
             raise ValueError(
                 "`field_name` must be supplied either directly or in `config`."
@@ -202,18 +189,19 @@ class BeamAligner:
             except ImportError:
                 grizli_cfg = None
             else:
-                grizli_cfg = GrizliBackendConfig.from_dict(
-                    cfg.backend.plugin_dict("grizli_multibeam")
+                grizli_cfg = cfg.backend.plugin_config(
+                    "grizli_multibeam", GrizliBackendConfig
                 )
 
-        self.use_stacks = args.get(
-            "use_stacks",
-            grizli_cfg.use_stacks if grizli_cfg is not None else True,
+        self.use_stacks = (
+            use_stacks
+            if use_stacks is not None
+            else (grizli_cfg.use_stacks if grizli_cfg is not None else True)
         )
 
         self.stack_beam_kwargs = recursive_merge(
             grizli_cfg.stack_beam_kwargs if grizli_cfg is not None else {},
-            args.get("stack_beam_kwargs", {}),
+            stack_beam_kwargs or {},
         )
 
         default_multib_kwargs = {
@@ -228,7 +216,7 @@ class BeamAligner:
             default_multib_kwargs,
             recursive_merge(
                 grizli_cfg.multibeam_kwargs if grizli_cfg is not None else {},
-                args.get("multibeam_kwargs", {}),
+                multibeam_kwargs or {},
             ),
         )
 
@@ -240,20 +228,24 @@ class BeamAligner:
             **imaging_cfg.bin_kwargs,
         }
         self.binning_kwargs = recursive_merge(
-            default_binning_kwargs, args.get("binning_kwargs", {})
+            default_binning_kwargs, binning_kwargs or {}
         )
         if not self.binning_kwargs.get("sn_filter"):
             raise ValueError(
                 "`sn_filter` must be specified in `binning_kwargs` or `config`."
             )
 
-        self.reproject_method = args.get(
-            "reproject_method", imaging_cfg.reproject_method
+        self.reproject_method = (
+            reproject_method
+            if reproject_method is not None
+            else imaging_cfg.reproject_method
         )
-        self.subpixel_sampling = args.get(
-            "subpixel_sampling", imaging_cfg.subpixel_sampling
+        self.subpixel_sampling = (
+            subpixel_sampling
+            if subpixel_sampling is not None
+            else imaging_cfg.subpixel_sampling
         )
-        self.n_cores = args.get("n_cores", imaging_cfg.n_cores)
+        self.n_cores = n_cores if n_cores is not None else imaging_cfg.n_cores
         self.bounding_cutout_kwargs = dict(imaging_cfg.bounding_cutout_kwargs)
         self.overwrite_beams = bool(imaging_cfg.overwrite_beams)
         self.overwrite_images = bool(imaging_cfg.overwrite_images)
@@ -268,24 +260,6 @@ class BeamAligner:
             self.run_all()
 
         return
-
-    def import_config(self, config: WFSSConfig | Mapping | PathLike) -> WFSSConfig:
-        """
-        Load and normalise a configuration file, mapping, or dataclass.
-
-        Parameters
-        ----------
-        config : WFSSConfig | Mapping | PathLike
-            A `~wfss_tools.config.WFSSConfig`, mapping, or TOML-formatted
-            configuration file containing the parameters to use for
-            alignment and binning.
-
-        Returns
-        -------
-        WFSSConfig
-            The normalised configuration dataclass.
-        """
-        return load_config(config)
 
     def import_info_dict(self, info_dict: dict | PathLike) -> dict:
         """
