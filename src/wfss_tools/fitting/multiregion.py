@@ -31,6 +31,7 @@ from wfss_tools.sed.base import SEDFitResult
 from wfss_tools.utils import (
     LINE_UP,
     atomic_write_path,
+    available_ram_bytes,
     dumps_numpy_json,
     float_dtype,
     limit_threadpools,
@@ -491,7 +492,8 @@ class MultiRegionFit:
             temp_dir = getattr(self, "temp_dir", Path.cwd())
             temp_dir.mkdir(exist_ok=True, parents=True)
             self._memmap_path = (
-                temp_dir / f"memmap_stacked_A_{self.obj_id}_{os.getpid()}.dat"
+                temp_dir
+                / f"memmap_stacked_A_{self.obj_id}_{os.getpid()}_{id(self)}.dat"
             )
             self._stacked_A = np.memmap(
                 self._memmap_path,
@@ -503,7 +505,7 @@ class MultiRegionFit:
             import psutil
 
             total_req = int(np.prod(shape)) * np.dtype(float_dtype).itemsize
-            if total_req > psutil.virtual_memory().available:
+            if total_req > available_ram_bytes():
                 raise MemoryError(
                     "The required design matrix exceeds available RAM. "
                     "Pass `memmap=True` or reduce the number of samples/regions."

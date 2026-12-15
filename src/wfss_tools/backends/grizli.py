@@ -1701,6 +1701,99 @@ class GrizliBeamBackend(SpectralDataModel):
             backend.mb.beams[ib].background = float(bg_val)
         return backend
 
+    @classmethod
+    def warmup_cache(cls) -> list[str]:
+        """
+        Pre-compile Grizli dispersion and interpolation Numba kernels.
+
+        Returns
+        -------
+        list[str]
+            Names of the Grizli Numba kernels warmed from cache.
+        """
+        warmed: list[str] = []
+        with limit_threadpools(1):
+            _collect_active_cols(
+                np.zeros(1, dtype=np.int64),
+                np.zeros(1, dtype=np.int64),
+                np.zeros(1, dtype=np.int32),
+                1,
+                1,
+                np.zeros(1, dtype=np.bool_),
+                0,
+            )
+            warmed.append("_collect_active_cols")
+
+            seg_chunk = np.zeros(0, dtype=np.int64)
+            keep_mask = np.zeros((1, 1), dtype=np.bool_)
+            col_map = np.full((1, 1), -1, dtype=np.int32)
+            spec_b = np.zeros((1, 1), dtype=float_dtype)
+            indptr64 = np.zeros(2, dtype=np.int64)
+            arr_f = np.zeros(1, dtype=float_dtype)
+            arr_i64 = np.zeros(1, dtype=np.int64)
+            arr_i32 = np.zeros(1, dtype=np.int32)
+            norm_sq = np.zeros(1, dtype=np.float64)
+
+            _disperse_to_csc_chunk(
+                seg_chunk,
+                keep_mask,
+                col_map,
+                spec_b,
+                indptr64,
+                arr_f,
+                arr_i64,
+                indptr64,
+                arr_i32,
+                arr_i32,
+                arr_i64,
+                arr_f,
+                arr_f,
+                1,
+                1,
+                arr_i64,
+                arr_f,
+                arr_i32,
+                norm_sq,
+                True,
+                arr_f,
+            )
+            warmed.append("_disperse_to_csc_chunk")
+
+            _normalise_csc_cols(
+                np.zeros(0, dtype=np.int32),
+                np.zeros(2, dtype=np.int32),
+                arr_f,
+                norm_sq,
+            )
+            warmed.append("_normalise_csc_cols")
+
+            out_dense = np.zeros((1, 1), dtype=float_dtype)
+            _disperse_beam_chunk_dense(
+                seg_chunk,
+                1,
+                spec_b,
+                indptr64,
+                arr_f,
+                arr_i64,
+                indptr64,
+                arr_i32,
+                arr_i64,
+                arr_f,
+                arr_i32,
+                1,
+                1,
+                out_dense,
+                True,
+            )
+            warmed.append("_disperse_beam_chunk_dense")
+
+            x_grid = np.array([1.0, 2.0], dtype=np.float64)
+            y_vals = np.array([1.0, 2.0], dtype=np.float64)
+            interp_conserve_c(x_grid, x_grid, y_vals)
+            warmed.append("interp_conserve_c")
+
+        return warmed
+
     # ---------------------------------------------------------------------
     # Grizli-specific science products
     # ---------------------------------------------------------------------
@@ -1833,7 +1926,8 @@ class GrizliBeamBackend(SpectralDataModel):
 
         out_path = Path(out_path)
         out_path.parent.mkdir(exist_ok=True, parents=True)
-        stacked_hdul.writeto(out_path, output_verify="silentfix", overwrite=True)
+        with atomic_write_path(out_path) as tmp_out:
+            stacked_hdul.writeto(tmp_out, output_verify="silentfix", overwrite=True)
         return out_path
 
     def save_line_maps(
@@ -1955,7 +2049,8 @@ class GrizliBeamBackend(SpectralDataModel):
         pixscale = eff_pline.get("pixscale", 0.06)
         stem = f"regions_{obj_id:05d}_z_{obj_z}_{pixscale}arcsec"
         line_fits_path = out_dir / f"{stem}.line.fits"
-        line_hdu.writeto(line_fits_path, output_verify="silentfix", overwrite=True)
+        with atomic_write_path(line_fits_path) as tmp_line_fits:
+            line_hdu.writeto(tmp_line_fits, output_verify="silentfix", overwrite=True)
 
         if save_png and "DSCI" in line_hdu:
             import matplotlib.pyplot as plt

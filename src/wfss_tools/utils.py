@@ -43,6 +43,7 @@ __all__ = [
     "configure_worker_environment",
     "get_mp_context",
     "warmup_numba_cache",
+    "available_ram_bytes",
     "tqdm_disabled",
     "object_log_path",
     "redirect_object_logs",
@@ -772,9 +773,9 @@ def file_lock(lock_path: PathLike) -> Iterator[None]:
     Serialise concurrent threads and processes on a sidecar lock file.
 
     Combines an in-process `threading.Lock` keyed by the resolved lock-file
-    path with an exclusive POSIX `fcntl.flock` lock (when `fcntl` is
-    available) so both multi-threaded and multi-process workers wait safely
-    on shared outputs without unlinking the lock inode.
+    path with an inode-verified POSIX `fcntl.flock` lock (when `fcntl` is
+    available) and unlinks the lock file before releasing the lock so stale
+    ``.lock`` files do not accumulate on disk.
 
     Parameters
     ----------
@@ -796,14 +797,55 @@ def file_lock(lock_path: PathLike) -> Iterator[None]:
             _FILE_LOCKS[resolved] = thread_lock
 
     with thread_lock:
-        with open(resolved, "a+b") as lock_file:
-            if fcntl is not None:
+        if fcntl is None:
+            with open(resolved, "a+b"):
+                try:
+                    yield
+                finally:
+                    resolved.unlink(missing_ok=True)
+            return
+
+        while True:
+            lock_file = open(resolved, "a+b")
+            try:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                fd_stat = os.fstat(lock_file.fileno())
+                try:
+                    path_stat = os.stat(resolved)
+                except FileNotFoundError:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    lock_file.close()
+                    continue
+                if (fd_stat.st_dev, fd_stat.st_ino) != (
+                    path_stat.st_dev,
+                    path_stat.st_ino,
+                ):
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    lock_file.close()
+                    continue
+            except BaseException:
+                lock_file.close()
+                raise
+
             try:
                 yield
             finally:
-                if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                try:
+                    try:
+                        cur_stat = os.stat(resolved)
+                    except FileNotFoundError:
+                        cur_stat = None
+                    if cur_stat is not None and (
+                        (fd_stat.st_dev, fd_stat.st_ino)
+                        == (cur_stat.st_dev, cur_stat.st_ino)
+                    ):
+                        resolved.unlink(missing_ok=True)
+                finally:
+                    try:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_file.close()
+            break
 
 
 def configure_headless_matplotlib() -> None:
@@ -913,7 +955,43 @@ def get_mp_context(
     return multiprocessing.get_context(eff_method)
 
 
-def warmup_numba_cache(*, include_optional: bool = True) -> list[str]:
+def available_ram_bytes() -> int:
+    """
+    Estimate currently available system memory in bytes.
+
+    Queries ``psutil.virtual_memory().available`` when ``psutil`` is
+    installed, falling back to ``MemAvailable`` in ``/proc/meminfo`` on
+    Linux or a conservative ``16 GiB`` default.
+
+    Returns
+    -------
+    int
+        Estimated available RAM in bytes.
+    """
+    try:
+        import psutil
+    except ImportError:
+        psutil = None  # type: ignore[assignment]
+
+    if psutil is not None:
+        return int(psutil.virtual_memory().available)
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+
+    return 16 * 1024**3
+
+
+def warmup_numba_cache(
+    *,
+    include_optional: bool = True,
+    backend_type: str | None = None,
+) -> list[str]:
     """
     Pre-compile cached Numba kernels in the parent process.
 
@@ -922,7 +1000,8 @@ def warmup_numba_cache(*, include_optional: bool = True) -> list[str]:
     parallel.
 
     Note that this function will have to be updated to include any future
-    functions also requiring compilation.
+    core functions also requiring compilation, while backend-specific
+    kernels are delegated to `SpectralDataModel.warmup_cache()`.
 
     Also note that I still need to check how this interacts with JAX, so
     there's a high chance this won't yet work well with the Roman disperser
@@ -931,13 +1010,19 @@ def warmup_numba_cache(*, include_optional: bool = True) -> list[str]:
     Parameters
     ----------
     include_optional : bool, optional
-        If ``True`` (default), also warm optional ``grizli`` backend and
-        spectral-resampling kernels when their dependencies are installed.
+        If ``True`` (default) and ``backend_type`` is ``None``, also warm
+        optional registered and built-in spectral data backends whose
+        dependencies are installed.
+    backend_type : str | None, optional
+        Specific registered spectral backend identifier (e.g.
+        ``"grizli_multibeam"``) whose `warmup_cache()` hook should be
+        invoked instead of probing all optional backends. By default
+        ``None``.
 
     Returns
     -------
     list[str]
-        Names of the Numba kernels compiled or loaded from cache.
+        Names of the kernels compiled or warmed from cache.
     """
     warmed: list[str] = []
     with limit_threadpools(1):
@@ -969,99 +1054,27 @@ def warmup_numba_cache(*, include_optional: bool = True) -> list[str]:
         )
         warmed.append("_nnls_gram_cd")
 
-        if include_optional:
-            try:
-                from wfss_tools.backends.grizli import (
-                    _collect_active_cols,
-                    _disperse_beam_chunk_dense,
-                    _disperse_to_csc_chunk,
-                    _normalise_csc_cols,
-                )
+        if backend_type is not None:
+            from wfss_tools.backends.base import SpectralDataModel
 
-                _collect_active_cols(
-                    np.zeros(1, dtype=np.int64),
-                    np.zeros(1, dtype=np.int64),
-                    np.zeros(1, dtype=np.int32),
-                    1,
-                    1,
-                    np.zeros(1, dtype=np.bool_),
-                    0,
-                )
-                warmed.append("_collect_active_cols")
+            backend_cls = SpectralDataModel._resolve_backend_cls(backend_type)
+            warmed.extend(backend_cls.warmup_cache())
+        elif include_optional:
+            from wfss_tools.backends.base import SpectralDataModel
 
-                seg_chunk = np.zeros(0, dtype=np.int64)
-                keep_mask = np.zeros((1, 1), dtype=np.bool_)
-                col_map = np.full((1, 1), -1, dtype=np.int32)
-                spec_b = np.zeros((1, 1), dtype=float_dtype)
-                indptr64 = np.zeros(2, dtype=np.int64)
-                arr_f = np.zeros(1, dtype=float_dtype)
-                arr_i64 = np.zeros(1, dtype=np.int64)
-                arr_i32 = np.zeros(1, dtype=np.int32)
-                norm_sq = np.zeros(1, dtype=np.float64)
-
-                _disperse_to_csc_chunk(
-                    seg_chunk,
-                    keep_mask,
-                    col_map,
-                    spec_b,
-                    indptr64,
-                    arr_f,
-                    arr_i64,
-                    indptr64,
-                    arr_i32,
-                    arr_i32,
-                    arr_i64,
-                    arr_f,
-                    arr_f,
-                    1,
-                    1,
-                    arr_i64,
-                    arr_f,
-                    arr_i32,
-                    norm_sq,
-                    True,
-                    arr_f,
-                )
-                warmed.append("_disperse_to_csc_chunk")
-
-                _normalise_csc_cols(
-                    np.zeros(0, dtype=np.int32),
-                    np.zeros(2, dtype=np.int32),
-                    arr_f,
-                    norm_sq,
-                )
-                warmed.append("_normalise_csc_cols")
-
-                out_dense = np.zeros((1, 1), dtype=float_dtype)
-                _disperse_beam_chunk_dense(
-                    seg_chunk,
-                    1,
-                    spec_b,
-                    indptr64,
-                    arr_f,
-                    arr_i64,
-                    indptr64,
-                    arr_i32,
-                    arr_i64,
-                    arr_f,
-                    arr_i32,
-                    1,
-                    1,
-                    out_dense,
-                    True,
-                )
-                warmed.append("_disperse_beam_chunk_dense")
-            except ImportError:
-                pass
-
-            try:
-                from grizli.utils_numba.interp import interp_conserve_c
-
-                x_grid = np.array([1.0, 2.0], dtype=np.float64)
-                y_vals = np.array([1.0, 2.0], dtype=np.float64)
-                interp_conserve_c(x_grid, x_grid, y_vals)
-                warmed.append("interp_conserve_c")
-            except ImportError:
-                pass
+            seen_cls: set[type[SpectralDataModel]] = set()
+            candidates = sorted(
+                set(SpectralDataModel._registry.keys())
+                | set(SpectralDataModel._builtin_backends.keys())
+            )
+            for btype in candidates:
+                try:
+                    backend_cls = SpectralDataModel._resolve_backend_cls(btype)
+                except (ImportError, ValueError):
+                    continue
+                if backend_cls in seen_cls:
+                    continue
+                seen_cls.add(backend_cls)
+                warmed.extend(backend_cls.warmup_cache())
 
     return warmed
