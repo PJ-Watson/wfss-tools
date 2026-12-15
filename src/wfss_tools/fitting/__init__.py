@@ -5,8 +5,8 @@ Included modules:
 
 - ``multiregion``: `MultiRegionFit` class and spectrum deduplication
   utilities.
-- ``nnls``: Custom Cholesky/Coordinate-Descent NNLS solvers (`CDNNLS`,
-  `fnnls`, `fennls`).
+- ``nnls``: Sparse/dense NNLS solver wrappers (`adelie` / `scipy`) and
+  active-set Gram-matrix coordinate-descent polishing.
 """
 
 from wfss_tools.fitting.multiregion import (
