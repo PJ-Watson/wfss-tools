@@ -553,6 +553,7 @@ class BeamAligner:
         overwrite: bool = False,
         seg_map: ArrayLike | PathLike | None = None,
         data_model: SpectralDataModel | None = None,
+        n_cores: int | None = None,
     ) -> Path:
         """
         Spatially bin the aligned photometry using a segmentation map.
@@ -580,6 +581,9 @@ class BeamAligner:
         data_model : ~wfss_tools.backends.base.SpectralDataModel | None, optional
             Backend providing ``reference_seg_map`` when ``seg_map`` is
             not supplied explicitly, by default ``None``.
+        n_cores : int | None, optional
+            Maximum worker threads for binning operations. If ``None``
+            (default), uses ``self.n_cores``.
 
         Returns
         -------
@@ -631,22 +635,27 @@ class BeamAligner:
                 if cand_beam is not None:
                     used_beam_loc = Path(cand_beam)
 
+            eff_n_cores = resolve_n_cores(self.n_cores if n_cores is None else n_cores)
+            primary_header_items: dict[str, tuple[object, str]] = {
+                "OBJID": (self.obj_id, "Target object ID"),
+            }
+            if used_beam_loc is not None:
+                primary_header_items["BEAMFILE"] = (
+                    str(used_beam_loc),
+                    "Aligned/stacked beams FITS file",
+                )
+
             bin_and_save(
                 obj_id=self.obj_id,
                 out_dir=self.binned_data_dir,
                 seg_map=eff_seg,
                 info_dict=info,
                 binned_name=binned_name,
+                overwrite=overwrite,
+                n_cores=eff_n_cores,
+                primary_header_items=primary_header_items,
                 **eff_binning_kwargs,
             )
-
-            with fits.open(binned_data_path, mode="update") as hdul:
-                hdul[0].header["OBJID"] = (self.obj_id, "Target object ID")
-                if used_beam_loc is not None:
-                    hdul[0].header["BEAMFILE"] = (
-                        str(used_beam_loc),
-                        "Aligned/stacked beams FITS file",
-                    )
 
         self.binned_data_path = binned_data_path
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from os import PathLike
+from pathlib import Path
 from typing import Any
 
 import astropy.visualization as astrovis
@@ -14,7 +15,13 @@ from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 from tqdm import tqdm
 
-from wfss_tools.utils import tqdm_disabled
+from wfss_tools.config import resolve_n_cores
+from wfss_tools.utils import (
+    atomic_write_path,
+    limit_threadpools,
+    seg_slice,
+    tqdm_disabled,
+)
 
 try:
     from powerbin import PowerBin
@@ -457,7 +464,12 @@ def save_binned_data_arr(
         ]
     )
 
-    binned_data.writeto(out_path)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        raise OSError(f"File {str(out_path)!r} already exists.")
+    with atomic_write_path(out_path) as tmp_out:
+        binned_data.writeto(tmp_out, overwrite=True)
 
 
 def save_binned_data_fits(
@@ -470,6 +482,7 @@ def save_binned_data_fits(
     header: fits.Header | None = None,
     overwrite: bool = True,
     skip_zero: bool = True,
+    primary_header_items: dict[str, Any] | None = None,
 ) -> None:
     """
     Create a binned photometric catalogue from a segmentation map.
@@ -506,6 +519,9 @@ def save_binned_data_fits(
         Segmentation maps typically indicate non-detections with a ``0``
         value. By default, this parameter skips over ``0`` values of the
         input ``bin_labels`` when constructing output catalogues.
+    primary_header_items : dict[str, Any] | None, optional
+        Optional header entries written atomically into the primary HDU
+        before publishing ``out_path``, by default ``None``.
     """
 
     phot_cat = Table()
@@ -542,9 +558,14 @@ def save_binned_data_fits(
     if (skip_zero) & (bin_ids[0] == 0):
         phot_cat = phot_cat[1:]
 
+    primary_hdu = fits.PrimaryHDU()
+    if primary_header_items:
+        for key, value in primary_header_items.items():
+            primary_hdu.header[key] = value
+
     binned_data = fits.HDUList(
         [
-            fits.PrimaryHDU(),
+            primary_hdu,
             fits.ImageHDU(
                 data=bin_labels.astype(float),
                 header=header,
@@ -554,7 +575,15 @@ def save_binned_data_fits(
         ]
     )
 
-    binned_data.writeto(out_path, overwrite=overwrite)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_file() and not overwrite:
+        raise OSError(
+            f"'{out_path.name}' already exists. Set `overwrite=True` "
+            "if you wish to overwrite this file."
+        )
+    with atomic_write_path(out_path) as tmp_out:
+        binned_data.writeto(tmp_out, overwrite=True)
 
 
 def bin_and_save(
@@ -570,6 +599,8 @@ def bin_and_save(
     padding: int = 50,
     overwrite: bool = False,
     binned_name: str | None = None,
+    n_cores: int | None = None,
+    primary_header_items: dict[str, Any] | None = None,
     **bin_kwargs,
 ) -> PathLike:
     """
@@ -629,6 +660,14 @@ def bin_and_save(
         Specify the exact name used for writing the output file. If
         ``None`` (default), this will be automatically generated from
         the chosen binning parameters.
+    n_cores : int | None, optional
+        Maximum worker threads for colour-space queries and BLAS
+        operations inside binning, resolved via
+        `~wfss_tools.config.resolve_n_cores`. Defaults to ``1`` when
+        ``None``.
+    primary_header_items : dict[str, Any] | None, optional
+        Optional header entries written atomically into the primary HDU
+        of the output FITS file, by default ``None``.
     **bin_kwargs : dict, optional
         Any additional parameters to be passed through to
         `~wfss_tools.imaging.binning.constrained_adaptive`.
@@ -639,10 +678,12 @@ def bin_and_save(
         The path to the binned data, saved as a multi-extension FITS file.
     """
 
-    if isinstance(seg_map, PathLike):
+    if isinstance(seg_map, (str, PathLike)):
         seg_map = fits.getdata(seg_map, seg_hdu_index)
 
-    from wfss_tools.utils import seg_slice
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eff_n_cores = resolve_n_cores(1 if n_cores is None else n_cores)
 
     obj_img_idxs = seg_slice(seg_map, obj_id, padding=padding)
 
@@ -654,32 +695,34 @@ def bin_and_save(
     # Don't forget that the noise is the square root of the variance array
     noise = np.sqrt(fits.getdata(info_dict[sn_filter]["var"]))[obj_img_idxs]
 
-    if bin_scheme == "colour":
-        orig_images = []
-        for k, v in info_dict.items():
-            orig_images.append(fits.getdata(v["sci"])[obj_img_idxs])
-        bin_labels, nbins, bin_sn, bin_inv = colour_aggregate(
-            orig_images=orig_images,
-            signal=signal,
-            noise=noise,
-            target_sn=target_sn,
-            mask=seg_map[obj_img_idxs] != obj_id,
-            # crop=obj_img_idxs,
-            **bin_kwargs,
-        )
-    else:
+    with limit_threadpools(eff_n_cores):
+        if bin_scheme == "colour":
+            orig_images = []
+            for k, v in info_dict.items():
+                orig_images.append(fits.getdata(v["sci"])[obj_img_idxs])
+            bin_labels, nbins, bin_sn, bin_inv = colour_aggregate(
+                orig_images=orig_images,
+                signal=signal,
+                noise=noise,
+                target_sn=target_sn,
+                mask=seg_map[obj_img_idxs] != obj_id,
+                n_cores=eff_n_cores,
+                # crop=obj_img_idxs,
+                **bin_kwargs,
+            )
+        else:
 
-        use_hex = bin_scheme == "hexbin" or bin_scheme != "vorbin"
+            use_hex = bin_scheme == "hexbin" or bin_scheme != "vorbin"
 
-        bin_labels, nbins, bin_sn, bin_inv = constrained_adaptive(
-            signal=signal,
-            noise=noise,
-            target_sn=target_sn,
-            mask=seg_map[obj_img_idxs] != obj_id,
-            use_hex=use_hex,
-            bin_diameter=bin_diameter,
-            **bin_kwargs,
-        )
+            bin_labels, nbins, bin_sn, bin_inv = constrained_adaptive(
+                signal=signal,
+                noise=noise,
+                target_sn=target_sn,
+                mask=seg_map[obj_img_idxs] != obj_id,
+                use_hex=use_hex,
+                bin_diameter=bin_diameter,
+                **bin_kwargs,
+            )
 
     if binned_name is None:
         # Give it a meaningful name - this avoids confusion if
@@ -695,12 +738,14 @@ def bin_and_save(
     else:
         save_binned_data_fits(
             bin_labels=bin_labels,
-            out_path=out_dir / f"{binned_name}_data.fits",
+            out_path=save_path,
             filter_keys=[*info_dict.keys()],
             signal_paths=[info_dict[f]["sci"] for f in info_dict.keys()],
             var_paths=[info_dict[f]["var"] for f in info_dict.keys()],
             crop=obj_img_idxs,
             header=signal_hdr,
+            overwrite=overwrite,
+            primary_header_items=primary_header_items,
         )
 
     return save_path
@@ -714,6 +759,7 @@ def colour_aggregate(
     plot: bool = False,
     quiet: bool = False,
     mask: ArrayLike | None = None,
+    n_cores: int = 1,
     **kwargs,
 ) -> tuple[ArrayLike, int, ArrayLike, ArrayLike]:
     """
@@ -745,6 +791,10 @@ def colour_aggregate(
     mask : ArrayLike | None, optional
         Values in the input signal and noise to mask out, i.e. where
         ``mask==True`` will not be included in the binned data.
+    n_cores : int, optional
+        Maximum worker threads passed to `scipy.spatial.KDTree.query`,
+        resolved via `~wfss_tools.config.resolve_n_cores`. By default
+        ``1``.
     **kwargs : dict, optional
         A catch-all for additional parameters not relevant for this
         binning scheme.
@@ -795,6 +845,8 @@ def colour_aggregate(
     curr_bin_idxs = [np.argmax((m_S / m_N)[avail_idxs])]
     avail_idxs[curr_bin_idxs] = False
 
+    eff_n_cores = resolve_n_cores(n_cores)
+
     kd = KDTree(m_C)
 
     with tqdm(unit=" pixels binned", disable=tqdm_disabled()) as progress:
@@ -820,7 +872,7 @@ def colour_aggregate(
                 break
 
             d, poss_idxs = kd.query(
-                m_C[curr_bin_idxs[-1]], k=len(avail_idxs), workers=-1
+                m_C[curr_bin_idxs[-1]], k=len(avail_idxs), workers=eff_n_cores
             )
 
             filtered = avail_idxs[poss_idxs]

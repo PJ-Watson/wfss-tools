@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from copy import deepcopy
 from os import PathLike
 from pathlib import Path
@@ -292,74 +293,89 @@ def calc_full_var(
 
             exp_hdr = exp_hdul[exp_hdu_index].header
             sample = int(exp_hdr.get("SAMPLE", 1))
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            exp_memmap: np.memmap | None = None
+            tmp_ctx = (
+                tempfile.TemporaryDirectory(prefix=".tmp_var_", dir=output_path.parent)
+                if sample != 1
+                else None
+            )
 
-            with fits.open(sci_path) as sci_hdul:
-                if sample == 1:
-                    full_exp = exp_hdul[exp_hdu_index].data
-                else:
-                    full_exp = np.memmap(
-                        output_path.parent / "temp_exp.dat",
-                        dtype=float,
-                        mode="w+",
-                        shape=(sci_hdul[sci_hdu_index].data.shape),
-                    )
-                    # Grow the exposure map to the original frame
-                    # full_exp = np.zeros(sci_hdul[sci_hdu_index].data.shape, dtype=int)
-                    full_exp[int(sample / 2) :: sample, int(sample / 2) :: sample] += (
-                        exp_hdul[exp_hdu_index].data * 1.0
-                    )
-                    full_exp = ndimage.maximum_filter(full_exp, sample, output=full_exp)
+            try:
+                with fits.open(sci_path) as sci_hdul:
+                    if sample == 1:
+                        full_exp = exp_hdul[exp_hdu_index].data
+                    else:
+                        assert tmp_ctx is not None
+                        exp_memmap = np.memmap(
+                            Path(tmp_ctx.name) / "temp_exp.dat",
+                            dtype=float,
+                            mode="w+",
+                            shape=sci_hdul[sci_hdu_index].data.shape,
+                        )
+                        # Grow the exposure map to the original frame
+                        exp_memmap[
+                            int(sample / 2) :: sample,
+                            int(sample / 2) :: sample,
+                        ] += (
+                            exp_hdul[exp_hdu_index].data * 1.0
+                        )
+                        full_exp = ndimage.maximum_filter(
+                            exp_memmap, sample, output=exp_memmap
+                        )
 
-                del exp_hdul[exp_hdu_index].data
+                    del exp_hdul[exp_hdu_index].data
 
-                print("Grown full exp map")
+                    print("Grown full exp map")
 
-                # Multiplicative factors that have been applied since the original count-rate images
-                phot_scale = 1.0
+                    # Multiplicative factors that have been applied since
+                    # the original count-rate images
+                    phot_scale = 1.0
 
-                for k in ["PHOTMJSR", "PHOTSCAL"]:
-                    # print(f"{k} {exp_hdr[k]:.3f}")
-                    phot_scale /= exp_hdr.get(k, 1)
+                    for k in ["PHOTMJSR", "PHOTSCAL"]:
+                        phot_scale /= exp_hdr.get(k, 1)
 
-                # Unit and pixel area scale factors
-                if "OPHOTFNU" in exp_hdr:
-                    phot_scale *= exp_hdr.get("PHOTFNU", 1) / exp_hdr.get("OPHOTFNU", 1)
+                    # Unit and pixel area scale factors
+                    if "OPHOTFNU" in exp_hdr:
+                        phot_scale *= exp_hdr.get("PHOTFNU", 1) / exp_hdr.get(
+                            "OPHOTFNU", 1
+                        )
 
-                # "effective_gain" = electrons per DN of the mosaic
-                # effective_gain = phot_scale * full_exp
-                full_exp *= phot_scale
-                print("Calculated effective gain")
+                    # "effective_gain" = electrons per DN of the mosaic
+                    full_exp *= phot_scale
+                    print("Calculated effective gain")
 
-                # Poisson variance in mosaic DN
-                # var_poisson_dn = (
-                #     np.maximum(sci_hdul[sci_hdu_index].data, 0) / effective_gain
-                # )
-                full_exp /= np.maximum(sci_hdul[sci_hdu_index].data, 0)
-                full_exp = full_exp ** (-1)
-                del sci_hdul[sci_hdu_index].data
+                    # Poisson variance in mosaic DN
+                    full_exp /= np.maximum(sci_hdul[sci_hdu_index].data, 0)
+                    full_exp = full_exp ** (-1)
+                    del sci_hdul[sci_hdu_index].data
 
-                print("About to open wht")
+                    print("About to open wht")
 
-                with fits.open(wht_path) as wht_hdul:
-                    # Original variance from the `wht` image = RNOISE + BACKGROUND
-                    # var_wht = 1 / wht_hdul[wht_hdu_index].data
-                    full_exp += 1 / wht_hdul[wht_hdu_index].data
+                    with fits.open(wht_path) as wht_hdul:
+                        # Original variance from the `wht` image = RNOISE + BACKGROUND
+                        full_exp += 1 / wht_hdul[wht_hdu_index].data
 
-                    del wht_hdul[wht_hdu_index].data
+                        del wht_hdul[wht_hdu_index].data
 
-                    new_hdr = sci_hdul[0].header.copy()
-                    # new_hdr[]
+                        new_hdr = sci_hdul[0].header.copy()
 
-                    # New total variance
-                    # var_total = var_wht + var_poisson_dn
+                        print("Making HDUList")
+                        var_hdul = fits.HDUList(
+                            [fits.PrimaryHDU(data=full_exp, header=new_hdr)]
+                        )
+                        print("Writing output")
 
-                    print("Making HDUList")
-                    var_hdul = fits.HDUList(
-                        [fits.PrimaryHDU(data=full_exp, header=new_hdr)]
-                    )
-                    print("Writing output")
-
-                    var_hdul.writeto(output_path, overwrite=True)
+                        with atomic_write_path(output_path) as tmp_out:
+                            var_hdul.writeto(tmp_out, overwrite=True)
+            finally:
+                if exp_memmap is not None:
+                    mmap_obj = getattr(exp_memmap, "_mmap", None)
+                    del exp_memmap
+                    if mmap_obj is not None:
+                        mmap_obj.close()
+                if tmp_ctx is not None:
+                    tmp_ctx.cleanup()
 
         return output_path
 
@@ -593,7 +609,8 @@ def reproject_image(
             if reproject_kwargs.get("order") in ["nearest-neighbor", 0]:
                 out_hdul[0].data[~(out_hdul[0].data >= 0)] = 0
 
-            out_hdul.writeto(output_path, overwrite=True)
+            with atomic_write_path(output_path) as tmp_out:
+                out_hdul.writeto(tmp_out, overwrite=True)
 
         return output_path
 
