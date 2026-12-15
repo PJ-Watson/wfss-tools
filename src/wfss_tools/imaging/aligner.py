@@ -742,15 +742,3 @@ class BeamAligner:
         )
 
         return new_beam_loc, binned_data_path
-
-
-if __name__ == "__main__":
-
-    # Test the current implementation against the existing functions
-    aligner = BeamAligner(
-        obj_id=3070,
-        config="/media/sharedData/python/py3.13_PIE/code/wfss-tools/src/wfss_tools/sed/config_v9-TEST.toml",
-        out_dir="glass_niriss_bcgs/reduction_v9-TEST_v2",
-    )
-
-    beam_path, binned_data_path = aligner.run_all()
