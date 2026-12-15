@@ -723,9 +723,10 @@ class NullSEDFitter(SEDFitter2D):
         """
         from wfss_tools.samplers.grizli import GrizliTemplateSampler
 
+        del fit_result
         scalar_z = float(np.median(self.obj_z))
         return GrizliTemplateSampler(
-            posterior_dir=fit_result.binned_data_path.parent,
+            posterior_ids=region_ids,
             seed=seed,
             cpu_count=cpu_count,
             cache_all_spectra=cache_all_spectra,

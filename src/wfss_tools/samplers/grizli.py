@@ -40,9 +40,14 @@ class GrizliTemplateSampler(TemplateSampler):
 
     Parameters
     ----------
-    posterior_dir : Path
+    posterior_ids : ArrayLike or None, optional
+        The ordered list of spatial region IDs to sample. Mutually optional
+        with ``posterior_dir``. If omitted, region IDs are discovered from
+        ``*.h5`` files in ``posterior_dir``.
+    posterior_dir : Path or str or None, optional
         The directory containing the ``*.h5`` region files used to
-        determine the spatial region IDs.
+        determine the spatial region IDs when ``posterior_ids`` is ``None``.
+        By default ``None``.
     seed : int, optional
         The base seed for all sampling, by default ``2744``.
     cpu_count : int, optional
@@ -75,7 +80,8 @@ class GrizliTemplateSampler(TemplateSampler):
 
     def __init__(
         self,
-        posterior_dir: Path,
+        posterior_ids: ArrayLike | None = None,
+        posterior_dir: Path | str | None = None,
         seed: int = 2744,
         cpu_count: int = -1,
         cache_all_spectra: bool = True,
@@ -85,26 +91,32 @@ class GrizliTemplateSampler(TemplateSampler):
         apply_IGM: bool = True,
     ):
         """
-        Initialise `GrizliTemplateSampler` and load redshifted `grizli` templates.
-        """
+        Initialise `GrizliTemplateSampler`.
 
-        super().__init__(seed)
+        This also loads redshifted `grizli` templates.
+        """
+        if posterior_ids is not None:
+            self.posterior_ids = [str(rid) for rid in posterior_ids]
+        elif posterior_dir is not None:
+            self.posterior_ids = [f.stem for f in Path(posterior_dir).glob("*.h5")]
+            try:
+                self.posterior_ids.sort(key=int)
+            except ValueError:
+                self.posterior_ids.sort()
+        else:
+            raise ValueError(
+                "Either `posterior_ids` or `posterior_dir` must be provided."
+            )
+
+        super().__init__(n_regions=len(self.posterior_ids), seed=seed)
 
         self.cpu_count = resolve_n_cores(cpu_count)
+        self.cache_all_spectra = bool(cache_all_spectra)
 
         self.veldisp = veldisp
         if spec_wavs is None:
             spec_wavs = np.arange(10000.0, 23000.0, 22.5)
         self.spec_wavs = spec_wavs
-
-        # Temporary hack, need to actually pass the region IDs through to start with.
-        # Currently order may not be exactly the same between the MultiRegionFitter
-        # and this class.
-        self.posterior_ids = [f.stem for f in posterior_dir.glob("*.h5")]
-        try:
-            self.posterior_ids.sort(key=int)
-        except:
-            self.posterior_ids.sort()
 
         import grizli.utils as grizli_utils
 
@@ -219,13 +231,11 @@ class GrizliTemplateSampler(TemplateSampler):
             Any additional keyword arguments.
         """
 
+        del extra_region_idxs, n_extra_samples
+
         all_models = np.tile(model_seeds, (len(self.posterior_ids), 1))
 
-        unique_models, unique_models_inv = np.unique(
-            all_models.ravel(), return_inverse=True
-        )
-
-        self.model_spectra = self.temp_flux_arr[unique_models_inv]
+        self.model_spectra = self.temp_flux_arr[all_models.ravel()]
 
     def gen_emline_spectra(
         self,
@@ -255,6 +265,7 @@ class GrizliTemplateSampler(TemplateSampler):
             in a single process here. By default ``None``.
         """
 
+        del cpu_count
         if emline is None:
             line_mask = self.temp_is_line
         else:
