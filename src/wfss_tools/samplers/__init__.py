@@ -7,10 +7,9 @@ Optional concrete samplers (`wfss_tools.samplers.bagpipes` and
 """
 
 from wfss_tools.samplers.base import TemplateSampler
-from wfss_tools.samplers.lines import CLOUDY_LINE_MAP, check_coverage
+from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
 
 __all__ = [
     "CLOUDY_LINE_MAP",
     "TemplateSampler",
-    "check_coverage",
 ]

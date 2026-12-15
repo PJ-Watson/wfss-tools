@@ -4,7 +4,6 @@ import numpy as np
 
 __all__ = [
     "CLOUDY_LINE_MAP",
-    "check_coverage",
     "NIRISS_050_FILTER_LIMITS",
     "NIRISS_001_FILTER_LIMITS",
 ]
