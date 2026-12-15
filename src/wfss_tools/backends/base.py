@@ -16,7 +16,12 @@ import numpy as np
 from astropy.wcs import WCS
 from numpy.typing import ArrayLike, NDArray
 
-from wfss_tools.config import ConfigSection, WFSSConfig, load_config
+from wfss_tools.config import (
+    ConfigSection,
+    WFSSConfig,
+    load_config,
+    resolve_n_cores,
+)
 
 if TYPE_CHECKING:
     import scipy.sparse as sp
@@ -60,6 +65,7 @@ class SpectralDataModel(ABC):
 
     backend_type: str = "base"
     config_cls: type[ConfigSection] = ConfigSection
+    prefers_all_cores: bool = False
     _registry: dict[str, type[SpectralDataModel]] = {}
     _builtin_backends: dict[str, tuple[str, str | None]] = {
         "grizli_multibeam": ("wfss_tools.backends.grizli", "grizli"),
@@ -513,6 +519,125 @@ class SpectralDataModel(ABC):
             The validated plugin configuration dataclass.
         """
         return cls.config_cls.from_dict(config.backend.plugin_dict(cls.backend_type))
+
+    @classmethod
+    def warmup_cache(cls) -> list[str]:
+        """
+        Warm compiled kernels or runtime caches before forking/spawning.
+
+        Subclasses using JIT/XLA runtimes (e.g. Numba or JAX) may override
+        this hook to pre-compile kernels once in the parent process.
+
+        Returns
+        -------
+        list[str]
+            Identifiers of the warmed kernels or caches.
+        """
+        return []
+
+    @classmethod
+    def plan_fitting_resources(
+        cls,
+        config: WFSSConfig,
+        *,
+        n_items: int = 1,
+        worker_cap: int | None = None,
+    ) -> tuple[int, int, int, int]:
+        """
+        Plan Stage 3 worker processes, per-worker cores, and NNLS threads.
+
+        Whilst unlikely, this can also be modified by subclasses if the
+        default core/thread slicing is suboptimal for any particular
+        backend.
+
+        Parameters
+        ----------
+        config : WFSSConfig
+            Normalised workflow configuration dataclass.
+        n_items : int, optional
+            Number of objects queued for Stage 3 fitting, by default ``1``.
+        worker_cap : int | None, optional
+            Optional worker cap combining ``resources.max_workers`` and
+            ``fitting.n_workers``, by default ``None``.
+
+        Returns
+        -------
+        total_cores : int
+            Resolved Stage 3 CPU core budget.
+        n_workers : int
+            Number of parallel Stage 3 worker processes.
+        threads_per_worker : int
+            CPU core/thread slice allocated to each Stage 3 worker.
+        nnls_threads : int
+            OpenMP thread limit forwarded to the Stage 3 NNLS solver.
+        """
+        fit_spec = (
+            config.fitting.n_cores
+            if config.fitting.n_cores is not None
+            else config.resources.n_cores
+        )
+        total_cores = resolve_n_cores(fit_spec)
+        nnls_spec = config.fitting.nnls.threads
+
+        if n_items <= 0:
+            nnls_threads = (
+                min(resolve_n_cores(nnls_spec), total_cores)
+                if nnls_spec is not None
+                else min(total_cores, 8)
+            )
+            return total_cores, 0, total_cores, max(1, nnls_threads)
+
+        if n_items == 1 or cls.prefers_all_cores:
+            n_workers = 1
+        else:
+            limits = [total_cores, n_items]
+            if worker_cap is not None:
+                limits.append(int(worker_cap))
+            n_workers = max(1, min(limits))
+
+        threads_per_worker = max(1, total_cores // n_workers)
+        nnls_threads = (
+            min(resolve_n_cores(nnls_spec), threads_per_worker)
+            if nnls_spec is not None
+            else min(threads_per_worker, 8)
+        )
+        return total_cores, n_workers, threads_per_worker, max(1, nnls_threads)
+
+    @classmethod
+    def apply_worker_core_budget(
+        cls,
+        cfg_dict: dict[str, Any],
+        n_cores: int,
+        *,
+        nnls_threads: int = 1,
+        **overrides: Any,
+    ) -> dict[str, Any]:
+        """
+        Apply per-worker core and NNLS thread limits to a config dict.
+
+        Parameters
+        ----------
+        cfg_dict : dict[str, Any]
+            A mutable deep-copied serialised `WFSSConfig` dictionary.
+        n_cores : int
+            The CPU core count assigned to this worker.
+        nnls_threads : int, optional
+            OpenMP thread count passed to ``fitting.nnls.threads``, by
+            default ``1``.
+        **overrides : Any, optional
+            Any additional backend-specific worker overrides.
+
+        Returns
+        -------
+        dict[str, Any]
+            Updated configuration dictionary.
+        """
+        del overrides
+        cfg_dict.setdefault("resources", {})["n_cores"] = int(n_cores)
+        fit_dict = cfg_dict.setdefault("fitting", {})
+        fit_dict["n_cores"] = int(n_cores)
+        fit_dict.setdefault("nnls", {})["threads"] = int(nnls_threads)
+        return cfg_dict
 
     @classmethod
     def _from_config(cls, config: WFSSConfig, **kwargs: Any) -> Self:
