@@ -39,7 +39,6 @@ dependencies = [
 
 [project.optional-dependencies]
 adaptive-binning = [
-    "vorbin",
     "powerbin",
 ]
 bagpipes = [

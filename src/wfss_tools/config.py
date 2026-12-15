@@ -709,13 +709,13 @@ class ImagingConfig(ConfigSection):
         ``reproject_method == "subpixel"``.
     bin_scheme : str
         The spatial binning scheme (``"colour"``, ``"hexbin"``, or
-        ``"vorbin"``).
+        ``"powerbin"``).
     target_sn : int | float
         The target S/N per spatial bin.
     sn_filter : str
         The name of the filter in ``info_dict`` used to estimate S/N.
     bin_diameter : int | float
-        The minimum pixel bin diameter for ``"hexbin"`` and ``"vorbin"``.
+        The minimum pixel bin diameter for ``"hexbin"`` and ``"powerbin"``.
     bin_kwargs : dict[str, Any]
         Any dditional keyword arguments forwarded to the binning routines.
     bounding_cutout_kwargs : dict[str, Any]
@@ -766,9 +766,9 @@ class ImagingConfig(ConfigSection):
         self.bin_scheme = validate_str(
             self.bin_scheme, "imaging.bin_scheme", allow_empty=False
         )
-        if self.bin_scheme not in {"colour", "hexbin", "vorbin"}:
+        if self.bin_scheme not in {"colour", "hexbin", "powerbin"}:
             raise ValueError(
-                "`imaging.bin_scheme` must be 'colour', 'hexbin', or 'vorbin', "
+                "`imaging.bin_scheme` must be 'colour', 'hexbin', or 'powerbin', "
                 f"got '{self.bin_scheme}'."
             )
         self.target_sn = validate_number(

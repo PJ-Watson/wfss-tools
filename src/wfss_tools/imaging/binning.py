@@ -1,7 +1,8 @@
-"""Spatial (hexagonal, Voronoi/PowerBin) and colour-space pixel binning."""
+"""Spatial (hexagonal and PowerBin) and colour-space pixel binning."""
 
 from __future__ import annotations
 
+import warnings
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -30,19 +31,11 @@ try:
 except ImportError:
     POWERBIN_AVAIL = False
 
-try:
-    from vorbin.voronoi_2d_binning import voronoi_2d_binning
-
-    VORBIN_AVAIL = True
-except ImportError:
-    VORBIN_AVAIL = False
-
 __all__ = [
     "hexbin",
     "constrained_adaptive",
     "colour_aggregate",
     "permute_axes_subtract",
-    "save_binned_data_arr",
     "save_binned_data_fits",
     "bin_and_save",
 ]
@@ -152,12 +145,8 @@ def constrained_adaptive(
     bin_diameter: float = 4,
     target_sn: float = 100,
     plot: bool = True,
-    quiet: bool = False,
-    cvt: bool = True,
-    wvt: bool = True,
     mask: ArrayLike | None = None,
     use_hex: bool = True,
-    use_powerbin: bool = True,
 ) -> tuple[ArrayLike, int, ArrayLike, ArrayLike]:
     """
     Perform a constrained adaptive binning method to reach a target S/N.
@@ -165,9 +154,8 @@ def constrained_adaptive(
     This function performs a 2-stage binning procedure, subject to a
     minimum bin diameter. The initial stage is a hexagonal binning scheme,
     which selects any bins that achieve the target S/N. This is followed
-    by a Voronoi tesselation on all remaining pixels, using the method of
-    `Cappellari & Copin 2003\
-        <https://ui.adsabs.harvard.edu/abs/2003MNRAS.342..345C>`_.
+    by adaptive Voronoi-style tessellation on all remaining pixels using
+    ``powerbin``.
 
     Parameters
     ----------
@@ -177,36 +165,21 @@ def constrained_adaptive(
         A 2D array containing the associated noise.
     bin_diameter : float, optional
         The minimum diameter of each bin (subject to pixel discretisation
-        effects), by default 10.
+        effects), by default ``4``.
     target_sn : float, optional
-        The desired S/N in each output bin, by default 100. This is only
-        guaranteed to be achieved for the hexagonal bins, as there is some
-        scatter on the S/N achieved through Voronoi binning.
+        The desired S/N in each output bin, by default ``100``. This is
+        only guaranteed to be achieved for the hexagonal bins, as there is
+        some scatter on the S/N achieved through adaptive tessellation.
     plot : bool, optional
         Show a comparison of the binned and unbinned data, alongside the
-        S/N and bin maps. By default ``False``.
-    quiet : bool, optional
-        Print the output of the Voronoi binning procedure, by default
-        ``False``.
-    cvt : bool, optional
-        Attempt to achieve a centroidal Voronoi tessellation, using the
-        method of `Cappellari & Copin 2003 \
-            <https://ui.adsabs.harvard.edu/abs/2003MNRAS.342..345C>`_,
-        by default ``True``.
-    wvt : bool, optional
-        Use the weighted Voronoi tessellation method by
-        `Diehl & Statler 2006 \
-            <https://ui.adsabs.harvard.edu/abs/2006MNRAS.368..497D>`_.
-        By default True.
+        S/N and bin maps. By default ``True``.
     mask : ArrayLike | None, optional
         Values in the input signal and noise to mask out, i.e. where
         ``mask==True`` will not be included in the binned data.
     use_hex : bool, optional
         Whether to perform the first stage of the binning procedure. If
-        ``False``, then this will be skipped, and only the Voronoi binning
-        procedure will be attempted. By default ``True``.
-    use_powerbin : bool, optional
-        Use the PowerBin algorithm instead.
+        ``False``, then this will be skipped, and only PowerBin adaptive
+        binning will be attempted. By default ``True``.
 
     Returns
     -------
@@ -241,7 +214,6 @@ def constrained_adaptive(
     )
 
     if not use_hex:
-        print("Skipping hex bin")
         hex_s_n = np.zeros_like(hex_s_n)
     good_hex_data = (hex_s_n >= target_sn)[hex_inv]
     if mask is not None:
@@ -249,66 +221,40 @@ def constrained_adaptive(
 
     num_hex_bins = len(np.unique(hex_idxs[good_hex_data]))
 
-    vorbin_idx = (
+    powerbin_idx = (
         ~good_hex_data & np.isfinite(f_noise) & np.isfinite(f_signal) & (f_noise > 0)
     )
 
     if mask is not None:
-        vorbin_idx &= ~mask.ravel()
+        powerbin_idx &= ~mask.ravel()
 
-    if POWERBIN_AVAIL and use_powerbin:
-
-        def capacity_spec(index):
-            """Calculates (S/N)^2 for a bin from its pixel indices."""
-            # Standard S/N formula for uncorrelated noise
-            sn = np.sum(f_signal[vorbin_idx][index]) / np.sqrt(
-                np.sum(f_noise[vorbin_idx][index] ** 2)
-            )
-            # Example for correlated noise (see full example file for details):
-            # sn /= 1 + 1.07 * np.log10(len(index))
-            return sn**2
-
-        pow_obj = PowerBin(
-            np.column_stack([X.ravel()[vorbin_idx], Y.ravel()[vorbin_idx]]),
-            capacity_spec,
-            target_capacity=target_sn**2,
-            pixelsize=1.0,
-        )
-
-        vor_idxs, vor_inv = np.unique(pow_obj.bin_num, return_inverse=True)
-
-    elif VORBIN_AVAIL and (not use_powerbin):
-
-        from vorbin.voronoi_2d_binning import voronoi_2d_binning
-
-        vorbin_output = voronoi_2d_binning(
-            x=X.ravel()[vorbin_idx],
-            y=Y.ravel()[vorbin_idx],
-            signal=f_signal[vorbin_idx],
-            noise=f_noise[vorbin_idx],
-            target_sn=target_sn,
-            pixelsize=1,
-            plot=False,
-            quiet=quiet,
-            cvt=cvt,
-            wvt=wvt,
-        )
-
-        vor_idxs, vor_inv = np.unique(vorbin_output[0], return_inverse=True)
-
-    else:
-
+    if not POWERBIN_AVAIL:
         raise ImportError(
-            f"The required package {"powerbin" if use_powerbin else "vorbin"} is not "
-            "available. Please install this, then re-run the script."
+            "The required package 'powerbin' is not available. Install it with "
+            "`pip install wfss-tools[adaptive-binning]`."
         )
 
-    vor_idxs += np.max(hex_idxs) + 1
+    def _capacity_spec(index):
+        """Calculate (S/N)^2 for a bin from its pixel indices."""
+        sn = np.sum(f_signal[powerbin_idx][index]) / np.sqrt(
+            np.sum(f_noise[powerbin_idx][index] ** 2)
+        )
+        return sn**2
 
-    num_vor_bins = len(np.unique(vor_idxs))
+    pow_obj = PowerBin(
+        np.column_stack([X.ravel()[powerbin_idx], Y.ravel()[powerbin_idx]]),
+        _capacity_spec,
+        target_capacity=target_sn**2,
+        pixelsize=1.0,
+    )
 
-    hex_idxs[vorbin_idx != ~good_hex_data] = -1
-    hex_idxs[vorbin_idx] = vor_idxs[vor_inv]
+    pbin_idxs, pbin_inv = np.unique(pow_obj.bin_num, return_inverse=True)
+    pbin_idxs += np.max(hex_idxs) + 1
+
+    num_powerbin_bins = len(np.unique(pbin_idxs))
+
+    hex_idxs[powerbin_idx != ~good_hex_data] = -1
+    hex_idxs[powerbin_idx] = pbin_idxs[pbin_inv]
 
     _all_unq, all_inv = np.unique(hex_idxs, return_inverse=True)
     nbins = len(_all_unq)
@@ -320,7 +266,9 @@ def constrained_adaptive(
     binned_s_n = binned_signal / binned_noise
     bin_labels = all_idxs.reshape(signal.shape)
     bin_inv = all_inv.reshape(signal.shape)
-    print(f"Total bins: {len(_all_unq)} (Hex: {num_hex_bins}, Voronoi: {num_vor_bins})")
+    print(
+        f"Total bins: {len(_all_unq)} (Hex: {num_hex_bins}, PowerBin: {num_powerbin_bins})"
+    )
 
     if plot:
         import matplotlib.pyplot as plt
@@ -378,100 +326,6 @@ def constrained_adaptive(
     return bin_labels, nbins, binned_s_n, bin_inv
 
 
-def save_binned_data_arr(
-    bin_labels: ArrayLike,
-    data_path: PathLike,
-    out_path: PathLike,
-    signal_hdu_idxs: ArrayLike,
-    noise_hdu_idxs: ArrayLike | None = None,
-    var_hdu_idxs: ArrayLike | None = None,
-    crop: tuple | None = None,
-):
-    """
-    Create a binned photometric catalogue from a segmentation map.
-
-    Realistically, this needs to be better thought out. Unlikely that
-    the input will be MEF, highly likely that it'll be combined from
-    multiple single FITS files.
-
-    Parameters
-    ----------
-    bin_labels : ArrayLike
-        A 2D ``int`` array, containing the bin label assigned to each
-        element of the input arrays.
-    data_path : PathLike
-        The multi-extension fits file containing the data to be binned.
-    out_path : PathLike
-        The path to save the output.
-    signal_hdu_idxs : ArrayLike
-        The indices of the HDUs containing the direct images.
-    noise_hdu_idxs : ArrayLike | None, optional
-        The indices of the HDUs containing the noise images. One of
-        ``noise_hdu_idxs`` and ``var_hdu_idxs`` must be given.
-    var_hdu_idxs : ArrayLike | None, optional
-        The indices of the HDUs containing the variance images.
-    crop : tuple | None, optional
-        A crop to be applied to the images before applying the binning
-        scheme, by default None.
-    """
-
-    phot_cat = Table()
-    bin_ids, bin_inv = np.unique(bin_labels, return_inverse=True)
-    phot_cat["bin_id"] = bin_ids.astype(str)
-    phot_cat["bin_area"] = np.bincount(bin_labels.ravel())
-
-    if crop is None:
-        crop = (slice(0, None), slice(0, None))
-
-    with fits.open(data_path) as hdul:
-
-        for s in signal_hdu_idxs:
-            try:
-                phot_cat[s] = np.bincount(
-                    bin_labels.ravel(), weights=hdul[s].data[crop].ravel()
-                )
-            except Exception as e:
-                print(e)
-                phot_cat[s] = np.nan
-        if noise_hdu_idxs is not None:
-            for s in noise_hdu_idxs:
-                try:
-                    phot_cat[s] = np.bincount(
-                        bin_labels.ravel(), weights=hdul[s].data[crop].ravel() ** 2
-                    )
-                except Exception as e:
-                    print(e)
-                    phot_cat[s] = np.nan
-        elif var_hdu_idxs is not None:
-            for s in var_hdu_idxs:
-                try:
-                    phot_cat[s] = np.bincount(
-                        bin_labels.ravel(), weights=hdul[s].data[crop].ravel()
-                    )
-                except Exception as e:
-                    print(e)
-                    phot_cat[s] = np.nan
-
-    binned_data = fits.HDUList(
-        [
-            fits.PrimaryHDU(),
-            fits.ImageHDU(
-                data=bin_labels,
-                # header=signal.header.copy(),
-                name="SEG_MAP",
-            ),
-            fits.BinTableHDU(data=phot_cat, name="PHOT_CAT"),
-        ]
-    )
-
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        raise OSError(f"File {str(out_path)!r} already exists.")
-    with atomic_write_path(out_path) as tmp_out:
-        binned_data.writeto(tmp_out, overwrite=True)
-
-
 def save_binned_data_fits(
     bin_labels: ArrayLike,
     out_path: PathLike,
@@ -486,9 +340,6 @@ def save_binned_data_fits(
 ) -> None:
     """
     Create a binned photometric catalogue from a segmentation map.
-
-    Unlike `~wfss_tools.imaging.binning.save_binned_data_arr`, this uses as input
-    multiple FITS files containing the signal and variance arrays.
 
     Parameters
     ----------
@@ -544,7 +395,11 @@ def save_binned_data_fits(
                     header.update(wcs.to_header())
 
             except Exception as e:
-                print(e, "blah", f)
+                warnings.warn(
+                    f"Failed to bin science flux for filter '{f}': {e}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 phot_cat[f"{f}_sci".lower()] = [np.nan] * len(bin_ids)
         with fits.open(v) as var_hdul:
             try:
@@ -552,7 +407,11 @@ def save_binned_data_fits(
                     bin_labels.ravel(), weights=var_hdul[0].data[crop].ravel()
                 )
             except Exception as e:
-                print(e, "whhy")
+                warnings.warn(
+                    f"Failed to bin variance for filter '{f}': {e}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 phot_cat[f"{f}_var".lower()] = np.nan
 
     if (skip_zero) & (bin_ids[0] == 0):
@@ -638,13 +497,13 @@ def bin_and_save(
         The desired S/N in each output bin, by default 100. This is only
         guaranteed to be achieved for the hexagonal bins (if using this
         binning scheme), as there is some scatter on the S/N achieved
-        through Voronoi binning.
+        through PowerBin adaptive binning.
     bin_scheme : str, optional
         Which binning scheme to use, by default ``"hexbin"``. In this
         case, the first stage of the binning procedure will be performed.
-        If ``"vorbin"``, then this will be skipped, and only the Voronoi
-        binning procedure will be attempted. If ``"colour"``, then
-        pixels will be aggregated based on their colour.
+        If ``"powerbin"``, then this will be skipped, and only PowerBin
+        adaptive binning will be attempted. If ``"colour"``, then pixels
+        will be aggregated based on their colour.
     bin_diameter : float, optional
         The minimum diameter of each bin (subject to pixel discretisation
         effects), by default 4.
@@ -712,7 +571,7 @@ def bin_and_save(
             )
         else:
 
-            use_hex = bin_scheme == "hexbin" or bin_scheme != "vorbin"
+            use_hex = bin_scheme != "powerbin"
 
             bin_labels, nbins, bin_sn, bin_inv = constrained_adaptive(
                 signal=signal,

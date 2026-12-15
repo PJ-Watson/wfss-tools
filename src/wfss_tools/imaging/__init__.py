@@ -9,7 +9,7 @@ Included modules:
   alignment.
 - ``psf``: PSF model generation (`gen_stpsf`), PSF matching, and
   convolution.
-- ``binning``: Spatial (hexagonal, Voronoi/PowerBin) and colour-space pixel
+- ``binning``: Spatial (hexagonal, PowerBin) and colour-space pixel
   binning.
 - ``discovery``: FITS image discovery and filename pattern matching.
 """
@@ -21,7 +21,6 @@ from wfss_tools.imaging.binning import (
     constrained_adaptive,
     hexbin,
     permute_axes_subtract,
-    save_binned_data_arr,
     save_binned_data_fits,
 )
 from wfss_tools.imaging.discovery import find_matches, parse_images_from_pattern
@@ -64,7 +63,6 @@ __all__ = [
     "reproject_and_convolve",
     "reproject_image",
     "reproject_subpixel",
-    "save_binned_data_arr",
     "save_binned_data_fits",
     "shift_and_accumulate_2d",
 ]

@@ -27,9 +27,8 @@ extras in ``pyproject.toml``:
   sampling (:mod:`wfss_tools.samplers.bagpipes`).
 - ``[psf]``: Installs ``stpsf`` for simulated JWST and Roman WFI PSF
   generation via :func:`~wfss_tools.imaging.psf.gen_stpsf`.
-- ``[adaptive-binning]``: Installs ``vorbin`` and ``powerbin`` for Voronoi /
-  adaptive spatial binning in :mod:`wfss_tools.imaging.binning`. As ``vorbin``
-  is now deprecated, this may change in future.
+- ``[adaptive-binning]``: Installs ``powerbin`` for adaptive spatial binning
+  in :mod:`wfss_tools.imaging.binning`.
 - ``[all]``: Installs all of the above extras together.
 
 For large multi-region NNLS problems, installing ``adelie`` is strongly

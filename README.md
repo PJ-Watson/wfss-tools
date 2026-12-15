@@ -20,7 +20,7 @@ Optional feature extras can be installed individually or together:
 python -m pip install "./wfss-tools[grizli]"            # grizli beam backend & beam stacking helpers
 python -m pip install "./wfss-tools[bagpipes]"          # bagpipes template sampling & SED fitting
 python -m pip install "./wfss-tools[psf]"               # stpsf PSF model generation
-python -m pip install "./wfss-tools[adaptive-binning]"  # vorbin / powerbin spatial binning
+python -m pip install "./wfss-tools[adaptive-binning]"  # powerbin spatial binning
 python -m pip install "./wfss-tools[all]"               # all optional dependencies
 ```
 
