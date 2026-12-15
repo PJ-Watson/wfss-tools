@@ -5,17 +5,15 @@ from __future__ import annotations
 import importlib
 import multiprocessing
 import multiprocessing.pool
-from multiprocessing.managers import SharedMemoryManager
-from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
 import h5py
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores
-from wfss_tools.utils import float_dtype, get_mp_context
+from wfss_tools.utils import get_mp_context
 
 __all__ = ["TemplateSampler"]
 
@@ -310,18 +308,3 @@ class TemplateSampler:
             The reconstructed template sampler.
         """
         raise NotImplementedError("Subclasses should implement this method.")
-
-
-def _test_process_affinity(task_id: int) -> None:
-    """
-    Print the current process and its CPU affinity mask for debugging.
-
-    Parameters
-    ----------
-    task_id : int
-        An identifier for the worker task being inspected.
-    """
-
-    import psutil
-
-    print(f"{task_id} : {psutil.Process()} : {psutil.Process().cpu_affinity()}")

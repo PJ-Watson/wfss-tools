@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import multiprocessing
 from dataclasses import dataclass
-from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
 from typing import Any, Self
 
@@ -14,7 +12,6 @@ from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores, validate_bool
 from wfss_tools.samplers.base import TemplateSampler
-from wfss_tools.utils import float_dtype
 
 __all__ = ["GrizliSamplerConfig", "GrizliTemplateSampler"]
 
@@ -199,11 +196,8 @@ class GrizliTemplateSampler(TemplateSampler):
         model_seeds: NDArray[np.int_],
         extra_region_idxs: NDArray[np.int_] | None = None,
         n_extra_samples: int = 0,
-        shared_memory_manger: SharedMemoryManager | None = None,
-        shared_memory_name: str | None = None,
-        shared_memory_shape: tuple[int, ...] | None = None,
         **kwargs: Any,
-    ) -> tuple[str, tuple[int, ...]] | None:
+    ) -> None:
         """
         Generate all model spectra given a set of model seeds.
 
@@ -214,75 +208,24 @@ class GrizliTemplateSampler(TemplateSampler):
         Parameters
         ----------
         model_seeds : NDArray[np.int_]
-            A 1D array of template indices in `self.temp_flux_arr`.
+            A 1D array of sample indices in `self.temp_flux_arr`.
         extra_region_idxs : NDArray[np.int_] | None, optional
             Accepted for compatibility with `TemplateSampler`; currently
             unused by this subclass. By default ``None``.
         n_extra_samples : int, optional
             Accepted for compatibility with `TemplateSampler`; currently
             unused by this subclass. By default ``0``.
-        shared_memory_manger : SharedMemoryManager | None, optional
-            A manager used to allocate a shared memory buffer for
-            `self.model_spectra` during multiprocessing, by default
-            ``None``.
-        shared_memory_name : str | None, optional
-            The name of an existing shared memory block to populate
-            instead of allocating a new one. Must be supplied together
-            with ``shared_memory_shape``. By default ``None``.
-        shared_memory_shape : tuple[int, ...] | None, optional
-            The shape of the existing shared memory array corresponding
-            to ``shared_memory_name``, by default ``None``.
         **kwargs : Any
             Any additional keyword arguments.
-
-        Returns
-        -------
-        tuple[str, tuple[int, ...]] | None
-            If ``shared_memory_manger`` is provided, returns
-            ``(name, shape)`` containing the shared memory block name and
-            array shape of the populated spectra. Otherwise returns
-            ``None``.
         """
 
-        # all_models = np.zeros(
-        #     (
-        #         len(self.posterior_ids),
-        #         len(model_seeds) + len(extra_region_idxs) * n_extra_samples,
-        #     )
-        # )
         all_models = np.tile(model_seeds, (len(self.posterior_ids), 1))
-
-        print(all_models.shape)
-        all_models_shape = all_models.shape
 
         unique_models, unique_models_inv = np.unique(
             all_models.ravel(), return_inverse=True
         )
 
         self.model_spectra = self.temp_flux_arr[unique_models_inv]
-
-        if shared_memory_manger is not None:
-            if (shared_memory_name is not None) and (shared_memory_shape is not None):
-                shm_model_spectra = multiprocessing.shared_memory.SharedMemory(
-                    name=shared_memory_name, create=False
-                )
-                model_spectra_arr = np.ndarray(
-                    shared_memory_shape, dtype=float_dtype, buffer=shm_model_spectra.buf
-                )
-            else:
-                shared_memory_shape = (*all_models_shape, self.model_spectra.shape[-1])
-                shm_model_spectra = shared_memory_manger.SharedMemory(
-                    size=np.dtype(float_dtype).itemsize * np.prod(shared_memory_shape),
-                )
-                model_spectra_arr = np.ndarray(
-                    shared_memory_shape,
-                    dtype=float_dtype,
-                    buffer=shm_model_spectra.buf,
-                )
-            model_spectra_arr[:] = self.model_spectra.reshape(
-                shared_memory_shape
-            ).astype(float_dtype)
-            return shm_model_spectra.name, model_spectra_arr.shape
 
     def gen_emline_spectra(
         self,
@@ -326,12 +269,8 @@ class GrizliTemplateSampler(TemplateSampler):
                     self.temp_names, [f"line {e}", f"line broad {e}", f"line agn {e}"]
                 )
 
-        print(f"{emline}, {self.temp_flux_arr[line_mask].shape=}")
-
         emline_temps = np.zeros_like(self.temp_flux_arr)
         emline_temps[line_mask] = self.temp_flux_arr[line_mask]
-
-        print(emline_temps.shape)
 
         self.model_emline_spectra = np.tile(
             emline_temps,

@@ -1,12 +1,10 @@
 """Bagpipes posterior template sampler for spatially-resolved fitting."""
 
 import ast
-import multiprocessing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import repeat
-from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
 from typing import Any, Self
 
@@ -488,11 +486,8 @@ class BagpipesTemplateSampler(TemplateSampler):
         extra_region_idxs: NDArray[np.int_] | None = None,
         n_extra_samples: int = 0,
         return_params: bool = False,
-        shared_memory_manger: SharedMemoryManager | None = None,
-        shared_memory_name: str | None = None,
-        shared_memory_shape: tuple[int, ...] | None = None,
         **kwargs,
-    ) -> tuple[str, tuple[int, ...]] | NDArray[np.float64] | None:
+    ) -> NDArray[np.float64] | None:
         """
         Generate all model spectra given a set of model seeds.
 
@@ -521,30 +516,15 @@ class BagpipesTemplateSampler(TemplateSampler):
             If ``True``, return the selected parameter array without
             generating spectra or updating instance attributes. By
             default ``False``.
-        shared_memory_manger : SharedMemoryManager, optional
-            A manager used to allocate a shared memory buffer for
-            `self.model_spectra` during multiprocessing, by default
-            ``None``.
-        shared_memory_name : str, optional
-            The name of an existing shared memory block to populate
-            instead of allocating a new one. Must be supplied together
-            with ``shared_memory_shape``. By default ``None``.
-        shared_memory_shape : tuple of int, optional
-            The shape of the existing shared memory array corresponding
-            to ``shared_memory_name``, by default ``None``.
         **kwargs : dict
             Any additional keyword parameters.
 
         Returns
         -------
-        shm_info : tuple of (str, tuple of int) or None
-            If ``shared_memory_manger`` is provided, returns
-            ``(name, shape)`` containing the shared memory block name and
-            array shape of the populated spectra. Otherwise returns
+        ndarray of float, shape (n_regions, n_total_samples, n_params) or None
+            Selected parameter array when ``return_params`` is ``True``;
+            otherwise updates instance attributes in place and returns
             ``None``.
-        selected_params : ndarray of float, shape (n_regions, n_total_samples, n_params)
-            Returned instead of ``shm_info`` when ``return_params`` is
-            ``True``.
         """
         # If restored from HDF5 without posterior_dir, reuse cached best-fit spectra
         if (
@@ -554,37 +534,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         ):
             if return_params:
                 return self.model_params
-            if shared_memory_manger is not None:
-                if (shared_memory_name is not None) and (
-                    shared_memory_shape is not None
-                ):
-                    shm_model_spectra = multiprocessing.shared_memory.SharedMemory(
-                        name=shared_memory_name, create=False
-                    )
-                    model_spectra_arr = np.ndarray(
-                        shared_memory_shape,
-                        dtype=float_dtype,
-                        buffer=shm_model_spectra.buf,
-                    )
-                else:
-                    shared_memory_shape = (
-                        len(self.posterior_ids),
-                        -1,
-                        self.model_spectra.shape[-1],
-                    )
-                    shm_model_spectra = shared_memory_manger.SharedMemory(
-                        size=np.dtype(float_dtype).itemsize * self.model_spectra.size,
-                    )
-                    model_spectra_arr = np.ndarray(
-                        shared_memory_shape,
-                        dtype=float_dtype,
-                        buffer=shm_model_spectra.buf,
-                    )
-                model_spectra_arr[:] = self.model_spectra.reshape(
-                    shared_memory_shape
-                ).astype(float_dtype)
-                return shm_model_spectra.name, model_spectra_arr.shape
-            return
+            return None
 
         assert n_extra_samples <= len(model_seeds), (
             "The number of models per additional region cannot "
@@ -622,12 +572,6 @@ class BagpipesTemplateSampler(TemplateSampler):
         if return_params:
             return self.all_model_params[all_models]
 
-        all_models_shape = all_models.shape
-
-        unique_models, unique_models_inv = np.unique(
-            all_models.ravel(), return_inverse=True
-        )
-
         # Keep 2D (n_unique_models, n_params) shape intact
         self.last_model_ids = all_models
         unique_models, unique_models_inv = np.unique(
@@ -640,32 +584,6 @@ class BagpipesTemplateSampler(TemplateSampler):
             unique_models_inv
         ]
         self.model_params = self.all_model_params[unique_models][unique_models_inv]
-
-        if shared_memory_manger is not None:
-            if (shared_memory_name is not None) and (shared_memory_shape is not None):
-                shm_model_spectra = multiprocessing.shared_memory.SharedMemory(
-                    name=shared_memory_name, create=False
-                )
-                model_spectra_arr = np.ndarray(
-                    shared_memory_shape, dtype=float_dtype, buffer=shm_model_spectra.buf
-                )
-            else:
-                shared_memory_shape = (*all_models_shape, self.model_spectra.shape[-1])
-                shm_model_spectra = shared_memory_manger.SharedMemory(
-                    size=np.dtype(float_dtype).itemsize * np.prod(shared_memory_shape),
-                )
-                model_spectra_arr = np.ndarray(
-                    shared_memory_shape,
-                    dtype=float_dtype,
-                    buffer=shm_model_spectra.buf,
-                )
-            if self.model_spectra.dtype == float_dtype:
-                model_spectra_arr.flat = self.model_spectra.flat
-            else:
-                model_spectra_arr[:] = self.model_spectra.reshape(
-                    shared_memory_shape
-                ).astype(float_dtype)
-            return shm_model_spectra.name, model_spectra_arr.shape
 
         return
 
