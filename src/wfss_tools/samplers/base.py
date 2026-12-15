@@ -13,7 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores
-from wfss_tools.utils import get_mp_context
+from wfss_tools.utils import get_mp_context, resolve_plugin_class
 
 __all__ = ["TemplateSampler"]
 
@@ -254,28 +254,13 @@ class TemplateSampler:
         if isinstance(sampler_type, bytes):
             sampler_type = sampler_type.decode("utf-8")
 
-        if sampler_type not in cls._registry and sampler_type in cls._builtin_samplers:
-            module_path, extra_name = cls._builtin_samplers[sampler_type]
-            try:
-                importlib.import_module(module_path)
-            except ImportError as exc:
-                extra_hint = (
-                    " Install the optional dependency with "
-                    f"`pip install wfss-tools[{extra_name}]`."
-                    if extra_name
-                    else ""
-                )
-                raise ImportError(
-                    f"Cannot load `sampler_type` '{sampler_type}': failed to import "
-                    f"'{module_path}'.{extra_hint}"
-                ) from exc
-
-        if sampler_type not in cls._registry:
-            raise ValueError(
-                f"Unknown `sampler_type` '{sampler_type}'. Registered types: "
-                f"{list(cls._registry.keys())}"
-            )
-        return cls._registry[sampler_type].from_hdf5(group, **kwargs)
+        sampler_cls = resolve_plugin_class(
+            sampler_type,
+            cls._registry,
+            cls._builtin_samplers,
+            kind="sampler_type",
+        )
+        return sampler_cls.from_hdf5(group, **kwargs)
 
     def to_hdf5(self, group: h5py.Group) -> None:
         """

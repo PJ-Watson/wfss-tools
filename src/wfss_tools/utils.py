@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import filecmp
+import importlib
 import json
 import multiprocessing
 import os
@@ -17,7 +18,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 try:
     import fcntl
@@ -42,6 +43,7 @@ __all__ = [
     "configure_headless_matplotlib",
     "configure_worker_environment",
     "get_mp_context",
+    "resolve_plugin_class",
     "warmup_numba_cache",
     "available_ram_bytes",
     "tqdm_disabled",
@@ -985,6 +987,71 @@ def available_ram_bytes() -> int:
                     return int(parts[1]) * 1024
 
     return 16 * 1024**3
+
+
+_TPlugin = TypeVar("_TPlugin")
+
+
+def resolve_plugin_class(
+    name: str,
+    registry: Mapping[str, type[_TPlugin]],
+    builtins: Mapping[str, tuple[str, str | None]],
+    *,
+    kind: str,
+    key: str | None = None,
+) -> type[_TPlugin]:
+    """
+    Look up a plugin class in a registry, lazily importing built-ins.
+
+    Parameters
+    ----------
+    name : str
+        User-facing plugin identifier (used in error messages).
+    registry : Mapping[str, type]
+        A mapping of registered plugin keys to plugin classes.
+    builtins : Mapping[str, tuple[str, str or None]]
+        A mpping of built-in plugin keys to ``(module_path, extra_name)``
+        pairs used for lazy import when a key is not yet registered.
+    kind : str
+        Identifier of the plugin field or category shown in error messages
+        (e.g. ``"backend_type"``, ``"sed.method"``, ``"sampler_type"``).
+    key : str or None, optional
+        Normalised lookup key into ``registry`` and ``builtins``. By
+        default ``None`` (uses ``name`` directly).
+
+    Returns
+    -------
+    type
+        The registered plugin class matching ``key`` (or ``name``).
+
+    Raises
+    ------
+    ImportError
+        If a built-in plugin's optional dependencies fail to import.
+    ValueError
+        If the resolved key is not registered in ``registry``.
+    """
+    lookup_key = name if key is None else key
+    if lookup_key not in registry and lookup_key in builtins:
+        module_path, extra_name = builtins[lookup_key]
+        try:
+            importlib.import_module(module_path)
+        except ImportError as exc:
+            extra_hint = (
+                f" Install the optional dependency with "
+                f"`pip install wfss-tools[{extra_name}]`."
+                if extra_name
+                else ""
+            )
+            raise ImportError(
+                f"Cannot load `{kind}` '{name}': failed to import "
+                f"'{module_path}'.{extra_hint}"
+            ) from exc
+    if lookup_key not in registry:
+        raise ValueError(
+            f"Unknown `{kind}` '{name}'. Registered values: {sorted(registry.keys())}"
+        )
+    return registry[lookup_key]
 
 
 def warmup_numba_cache(

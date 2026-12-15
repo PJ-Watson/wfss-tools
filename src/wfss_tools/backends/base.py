@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from wfss_tools.config import (
     load_config,
     resolve_n_cores,
 )
+from wfss_tools.utils import resolve_plugin_class
 
 if TYPE_CHECKING:
     import scipy.sparse as sp
@@ -481,27 +481,12 @@ class SpectralDataModel(ABC):
             If ``backend_type`` is not registered in
             `SpectralDataModel._registry`.
         """
-        if backend_type not in cls._registry and backend_type in cls._builtin_backends:
-            module_path, extra_name = cls._builtin_backends[backend_type]
-            try:
-                importlib.import_module(module_path)
-            except ImportError as exc:
-                extra_hint = (
-                    " Install the optional dependency with "
-                    f"`pip install wfss-tools[{extra_name}]`."
-                    if extra_name
-                    else ""
-                )
-                raise ImportError(
-                    f"Cannot load `backend_type` '{backend_type}': failed to import "
-                    f"'{module_path}'.{extra_hint}"
-                ) from exc
-        if backend_type not in cls._registry:
-            raise ValueError(
-                f"Unknown `backend_type` '{backend_type}'. "
-                f"Registered backends: {list(cls._registry.keys())}"
-            )
-        return cls._registry[backend_type]
+        return resolve_plugin_class(
+            backend_type,
+            cls._registry,
+            cls._builtin_backends,
+            kind="backend_type",
+        )
 
     @classmethod
     def validate_plugin_config(cls, config: WFSSConfig) -> ConfigSection:

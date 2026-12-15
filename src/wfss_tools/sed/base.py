@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike
@@ -19,6 +18,7 @@ from wfss_tools.config import (
     resolve_n_cores,
 )
 from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.utils import resolve_plugin_class
 
 if TYPE_CHECKING:
     from wfss_tools.samplers.grizli import GrizliTemplateSampler
@@ -173,28 +173,13 @@ class SEDFitter2D:
         ValueError
             If ``method`` is not registered in `SEDFitter2D._registry`.
         """
-        key = str(method).strip().lower()
-        if key not in cls._registry and key in cls._builtin_fitters:
-            module_path, extra_name = cls._builtin_fitters[key]
-            try:
-                importlib.import_module(module_path)
-            except ImportError as exc:
-                extra_hint = (
-                    " Install the optional dependency with "
-                    f"`pip install wfss-tools[{extra_name}]`."
-                    if extra_name
-                    else ""
-                )
-                raise ImportError(
-                    f"Cannot load `sed.method` '{method}': failed to import "
-                    f"'{module_path}'.{extra_hint}"
-                ) from exc
-        if key not in cls._registry:
-            raise ValueError(
-                f"Unsupported SED fitting method '{method}'. "
-                f"Registered fitters: {sorted(cls._registry.keys())}"
-            )
-        return cls._registry[key]
+        return resolve_plugin_class(
+            method,
+            cls._registry,
+            cls._builtin_fitters,
+            kind="sed.method",
+            key=str(method).strip().lower(),
+        )
 
     @classmethod
     def _plugin_subtable(cls, config: WFSSConfig) -> dict[str, Any]:
