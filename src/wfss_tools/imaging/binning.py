@@ -200,61 +200,62 @@ def constrained_adaptive(
 
     f_signal = signal.ravel()
     f_noise = noise.ravel()
-    if mask is None:
-        f_mask = np.zeros_like(f_noise)
+    f_mask = mask.ravel() if mask is not None else None
+
+    if use_hex:
+        hex_idxs, hex_bin_n, hex_s_n, hex_inv = hexbin(
+            X.ravel(),
+            Y.ravel(),
+            f_signal,
+            f_noise,
+            bin_diameter=bin_diameter,
+        )
+        good_hex_data = (hex_s_n >= target_sn)[hex_inv]
+        if f_mask is not None:
+            good_hex_data &= ~f_mask
+        num_hex_bins = len(np.unique(hex_idxs[good_hex_data]))
     else:
-        f_mask = mask.ravel()
-
-    hex_idxs, hex_bin_n, hex_s_n, hex_inv = hexbin(
-        X.ravel(),
-        Y.ravel(),
-        f_signal,
-        f_noise,
-        bin_diameter=bin_diameter,
-    )
-
-    if not use_hex:
-        hex_s_n = np.zeros_like(hex_s_n)
-    good_hex_data = (hex_s_n >= target_sn)[hex_inv]
-    if mask is not None:
-        good_hex_data &= ~f_mask
-
-    num_hex_bins = len(np.unique(hex_idxs[good_hex_data]))
+        hex_idxs = np.full(f_signal.shape, -1, dtype=int)
+        good_hex_data = np.zeros(f_signal.shape, dtype=bool)
+        num_hex_bins = 0
 
     powerbin_idx = (
         ~good_hex_data & np.isfinite(f_noise) & np.isfinite(f_signal) & (f_noise > 0)
     )
+    if f_mask is not None:
+        powerbin_idx &= ~f_mask
 
-    if mask is not None:
-        powerbin_idx &= ~mask.ravel()
+    # Invalid/masked pixels are assigned -1 so bin 0 maps to excluded pixels
+    hex_idxs[~(good_hex_data | powerbin_idx)] = -1
 
-    if not POWERBIN_AVAIL:
-        raise ImportError(
-            "The required package 'powerbin' is not available. Install it with "
-            "`pip install wfss-tools[adaptive-binning]`."
+    if np.any(powerbin_idx):
+        if not POWERBIN_AVAIL:
+            raise ImportError(
+                "The required package 'powerbin' is not available. Install it with "
+                "`pip install wfss-tools[adaptive-binning]`."
+            )
+
+        pb_signal = f_signal[powerbin_idx]
+        pb_noise2 = f_noise[powerbin_idx] ** 2
+
+        def _capacity_spec(index):
+            """Calculate (S/N)^2 for a bin from its pixel indices."""
+            sn = np.sum(pb_signal[index]) / np.sqrt(np.sum(pb_noise2[index]))
+            return sn**2
+
+        pow_obj = PowerBin(
+            np.column_stack([X.ravel()[powerbin_idx], Y.ravel()[powerbin_idx]]),
+            _capacity_spec,
+            target_capacity=target_sn**2,
+            pixelsize=1.0,
         )
 
-    def _capacity_spec(index):
-        """Calculate (S/N)^2 for a bin from its pixel indices."""
-        sn = np.sum(f_signal[powerbin_idx][index]) / np.sqrt(
-            np.sum(f_noise[powerbin_idx][index] ** 2)
-        )
-        return sn**2
-
-    pow_obj = PowerBin(
-        np.column_stack([X.ravel()[powerbin_idx], Y.ravel()[powerbin_idx]]),
-        _capacity_spec,
-        target_capacity=target_sn**2,
-        pixelsize=1.0,
-    )
-
-    pbin_idxs, pbin_inv = np.unique(pow_obj.bin_num, return_inverse=True)
-    pbin_idxs += np.max(hex_idxs) + 1
-
-    num_powerbin_bins = len(np.unique(pbin_idxs))
-
-    hex_idxs[powerbin_idx != ~good_hex_data] = -1
-    hex_idxs[powerbin_idx] = pbin_idxs[pbin_inv]
+        pbin_idxs, pbin_inv = np.unique(pow_obj.bin_num, return_inverse=True)
+        pbin_idxs += np.max(hex_idxs) + 1
+        num_powerbin_bins = len(pbin_idxs)
+        hex_idxs[powerbin_idx] = pbin_idxs[pbin_inv]
+    else:
+        num_powerbin_bins = 0
 
     _all_unq, all_inv = np.unique(hex_idxs, return_inverse=True)
     nbins = len(_all_unq)
