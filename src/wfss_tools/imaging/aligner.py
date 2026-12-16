@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -261,6 +262,40 @@ class BeamAligner:
 
         return
 
+    def _resolve_info_dict_paths(
+        self,
+        raw_info: Mapping[str, Any],
+        base_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """
+        Resolve relative ``sci``, ``var``, and ``psf`` paths.
+        """
+        resolved = deepcopy(dict(raw_info))
+        for band_meta in resolved.values():
+            if not isinstance(band_meta, Mapping):
+                continue
+            for key in ("sci", "var", "psf"):
+                val = band_meta.get(key)
+                if not isinstance(val, (str, PathLike)) or not str(val):
+                    continue
+                p = Path(val)
+                if p.is_absolute():
+                    continue
+                if base_dir is not None:
+                    cand_base = base_dir / p
+                    cand_root = self.root_dir / p
+                    if cand_base.exists():
+                        band_meta[key] = str(cand_base)
+                    elif cand_root.exists():
+                        band_meta[key] = str(cand_root)
+                    else:
+                        band_meta[key] = str(cand_base)
+                elif not p.exists():
+                    cand_root = self.root_dir / p
+                    if cand_root.exists():
+                        band_meta[key] = str(cand_root)
+        return resolved
+
     def import_info_dict(self, info_dict: dict | PathLike) -> dict:
         """
         Load the imaging file lookup dictionary.
@@ -277,9 +312,9 @@ class BeamAligner:
             The parsed imaging dictionary.
         """
 
-        if isinstance(info_dict, dict):
-            return info_dict
-        elif isinstance(info_dict, PathLike) or isinstance(info_dict, str):
+        if isinstance(info_dict, Mapping):
+            return self._resolve_info_dict_paths(info_dict)
+        if isinstance(info_dict, (PathLike, str)):
             import yaml
 
             info_path = Path(info_dict)
@@ -287,9 +322,9 @@ class BeamAligner:
                 info_path = self.root_dir / info_path
 
             with open(info_path, "r") as file:
-                return yaml.safe_load(file)
-        else:
-            raise TypeError("Cannot import `info_dict`.")
+                parsed = yaml.safe_load(file)
+            return self._resolve_info_dict_paths(parsed, base_dir=info_path.parent)
+        raise TypeError("Cannot import `info_dict`.")
 
     @property
     def default_beam_path(self) -> Path:
