@@ -195,7 +195,7 @@ class Bagpipes2D(SEDFitter2D):
     n_samples : int | None, optional
         The number of samples to generate for the model grid. If
         ``None`` (default), uses the value from ``config`` or defaults
-        to ``1e6``.
+        to ``50_000``.
     remake_atlas : bool | None, optional
         If ``True``, any existing model atlas with the same name will
         be recreated and overwritten. If ``None`` (default), uses the
@@ -271,7 +271,7 @@ class Bagpipes2D(SEDFitter2D):
         """
         Plan worker-process and per-worker thread allocation for Stage 2.
 
-        This determines the optical resource allocation for either the
+        This determines the optimal resource allocation for either the
         construction of a model atlas (CPU-bound), or fitting objects in
         parallel (RAM-bound).
 

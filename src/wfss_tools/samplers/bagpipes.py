@@ -171,11 +171,11 @@ class BagpipesTemplateSampler(TemplateSampler):
         lower than the number of spectra that may be sampled during
         fitting.
 
-        TODO: Inlcude this explanation somewhere
-        Why not cache spectra when generating the model atlas? bagpipes
-        speed depends on the spectral resolution. Broad and medium band
-        photometry is much faster than for a 2x oversampled NIRISS
-        spectrum.
+        Spectra are generated here rather than during Stage 2 model-atlas
+        construction because ``bagpipes`` runtime scales with spectral
+        resolution: evaluating broadband and medium-band photometry for
+        the full atlas is much faster than generating oversampled grism
+        spectra for every atlas model.
     veldisp : float, optional
         The velocity dispersion of the model galaxy in km/s, by default
         ``50``.

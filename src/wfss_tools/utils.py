@@ -1077,9 +1077,8 @@ def warmup_numba_cache(
     core functions also requiring compilation, while backend-specific
     kernels are delegated to `SpectralDataModel.warmup_cache()`.
 
-    Also note that I still need to check how this interacts with JAX, so
-    there's a high chance this won't yet work well with the Roman disperser
-    models.
+    Note that interaction with JAX-based backends (such as Roman
+    disperser models) has not yet been tested.
 
     Parameters
     ----------

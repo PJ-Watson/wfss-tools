@@ -25,7 +25,8 @@ direct-image preparation functionality, before SED and spectral fitting:
   (:func:`~wfss_tools.imaging.psf.match_photutils`,
   :func:`~wfss_tools.imaging.psf.match_pypher`), and batch-reproject and
   convolve mosaics (:func:`~wfss_tools.imaging.psf.reproject_and_convolve`,
-  supporting custom ``oversample``, ``save_unconvolved``, and ``n_cores``).
+  supporting custom ``oversample``, ``save_unconvolved``, and
+  ``reproject_image_kw`` (including ``n_cores``)).
 - **Spatial & Colour Binning** (:mod:`wfss_tools.imaging.binning`):
   Construct spatial regions with fixed hexagonal bins
   (:func:`~wfss_tools.imaging.binning.hexbin`), optional hexagonal inner bins
@@ -39,7 +40,7 @@ direct-image preparation functionality, before SED and spectral fitting:
 - **Stage 1 Aligner** (:mod:`wfss_tools.imaging.aligner`):
   Coordinate beam stacking (optional ``grizli``), direct-image alignment, and
   spatial binning via :class:`~wfss_tools.imaging.aligner.BeamAligner`, using
-  atomic writes and file locking when writing shared products.
+  atomic writes when saving output products.
 - **File Discovery** (:mod:`wfss_tools.imaging.discovery`):
   Discover multi-band science and variance mosaics from FITS headers
   (:func:`~wfss_tools.imaging.discovery.parse_images_from_pattern` and

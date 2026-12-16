@@ -16,7 +16,7 @@ Abstract Interface
 :mod:`wfss_tools.backends.base` defines:
 
 - :class:`~wfss_tools.backends.base.SpectralDataModel`: Abstract base class
-  managing observed data arrays (``sci``, ``ivar``, ``sivar``, ``grism_id``),
+  managing observed data arrays (``sci``, ``ivar``, ``sivar``, ``weight``),
   forward modelling (using sparse CSC or a dense array), direct-image WCS/shape
   and segmentation metadata, quality control, post-fit 1D/2D outputs, and HDF5
   serialisation/deserialisation (with automatic backend registration via

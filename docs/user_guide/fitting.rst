@@ -27,7 +27,7 @@ It does this across multiple iterations with checkpoint/resume support
 spectra on each iteration, and optionally recomputing the best-fit model with
 a smaller tolerance. A helper function
 :func:`~wfss_tools.fitting.multiregion.deduplicate_region_spectra` removes
-duplicate template draws between iterations.
+duplicate template draws within each region on a given iteration.
 
 When the best-fit model is found, this atomically writes a self-contained HDF5
 archive

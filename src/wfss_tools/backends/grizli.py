@@ -456,8 +456,7 @@ class GrizliBackendConfig(ConfigSection):
         If ``True``, stack beams by filter/grism/PA in Stage 1.
     bad_pa_threshold : float | None
         Chi-squared threshold for bad-PA rejection (``None`` disables it;
-        TOML ``false`` normalises to ``None``. God I can't wait until TOML
-        finally introduces a null type).
+        TOML ``false`` normalises to ``None``).
     multibeam_kwargs : dict[str, Any]
         Any additional keyword arguments forwarded to
         `grizli.multifit.MultiBeam`.

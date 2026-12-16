@@ -32,8 +32,8 @@ full-mosaic reprojection and PSF homogenisation
 (:mod:`wfss_tools.backends.grizli_utils`) steps that produce these inputs are
 documented and illustrated in Notebook 01.
 
-Note: these first steps may be included in the example at some later point,
-when I'm near the hard drive containing the original mosaics.
+End-to-end cutouts from the original full-field mosaics may be added to the
+example dataset in a future release.
 
 
 Notebook Overview

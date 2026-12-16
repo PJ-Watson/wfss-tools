@@ -8,8 +8,7 @@ Installation
 ============
 
 The core ``wfss-tools`` package only depends on standard scientific and
-astronomical packages, and can be installed from a cloned repository (PyPI
-release TBD, the ``refactor`` branch needs to be merged first) as:
+astronomical packages, and can be installed from a cloned repository as:
 
 .. code-block:: bash
 
@@ -18,7 +17,7 @@ release TBD, the ``refactor`` branch needs to be merged first) as:
 All instrument-specific and modelling dependencies are grouped into optional
 extras in ``pyproject.toml``:
 
-- ``[grizli]``: Installs ``grizli[jwst]``, ``drizzlepac``, and
+- ``[grizli]``: Installs ``grizli``, ``drizzlepac``, and
   ``scikit-learn`` for :mod:`wfss_tools.backends.grizli`,
   :mod:`wfss_tools.backends.grizli_utils`, and ``grizli`` beam stacking
   functions.
