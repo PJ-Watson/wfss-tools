@@ -16,7 +16,10 @@ copyright = "2024-2026, Peter J. Watson"
 author = "Peter J. Watson"
 
 import sys
+from contextlib import ExitStack
 from importlib.metadata import version as get_version
+
+from sphinx.ext.autodoc.mock import mock as mock_imports
 
 release: str = get_version("wfss-tools")
 # for example take major/minor
@@ -61,6 +64,16 @@ html_theme_options = {
 # Don't show typehints in description or signature
 autodoc_typehints = "none"
 autodoc_member_order = "bysource"
+autodoc_mock_imports = [
+    "adelie",
+    "bagpipes",
+    "bagpipes_extended",
+    "drizzlepac",
+    "grizli",
+    "powerbin",
+    "sklearn",
+    "stpsf",
+]
 
 # Create xrefs for parameter types in docstrings
 numpydoc_xref_param_type = True
@@ -92,3 +105,31 @@ intersphinx_mapping |= {
 
 # Any `...` defaults to a link
 default_role = "autolink"
+
+
+def setup(app):
+    """
+    Enable ``autodoc_mock_imports`` before ``sphinx_automodapi`` runs.
+
+    Connects event handlers to the Sphinx application lifecycle so that
+    modules listed in ``autodoc_mock_imports`` are mocked prior to
+    ``sphinx_automodapi`` collecting and generating stub files, and
+    restored once the build finishes.
+
+    Parameters
+    ----------
+    app : sphinx.application.Sphinx
+        The Sphinx application object to connect event handlers to.
+    """
+    mock_stack = ExitStack()
+
+    def _enter_mocks(app):
+        if app.config.autodoc_mock_imports:
+            mock_stack.enter_context(mock_imports(app.config.autodoc_mock_imports))
+
+    def _exit_mocks(app, exception):
+        mock_stack.close()
+
+    # Run before sphinx_automodapi's builder-inited handler (default priority 500)
+    app.connect("builder-inited", _enter_mocks, priority=100)
+    app.connect("build-finished", _exit_mocks)

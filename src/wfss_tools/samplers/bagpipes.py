@@ -1,5 +1,7 @@
 """Bagpipes posterior template sampler for spatially-resolved fitting."""
 
+from __future__ import annotations
+
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass

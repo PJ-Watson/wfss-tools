@@ -1,5 +1,7 @@
 """Stage 2 spatially-resolved 2D SED fitting using `bagpipes`."""
 
+from __future__ import annotations
+
 import hashlib
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext

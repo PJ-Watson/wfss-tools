@@ -46,7 +46,7 @@ bagpipes = [
     "bagpipes>=1.3.6",
 ]
 grizli = [
-    "grizli[jwst,aws]@git+https://github.com/PJ-Watson/grizli@new_workflow",
+    "grizli@git+https://github.com/PJ-Watson/grizli@new_workflow",
     "drizzlepac>=3.11.0",
     "scikit-learn",
 ]
