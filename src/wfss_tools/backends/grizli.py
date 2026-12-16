@@ -1985,8 +1985,8 @@ class GrizliBeamBackend(SpectralDataModel):
             full_nebularf = self._unpack_masked(line.neb_model)
 
             add_hdu: fits.HDUList | None = None
-            line_flux_i = np.nan
-            line_err_i = np.nan
+            line_flux_i = 0.0
+            line_err_i = 0.0
 
             for is_cont in (True, False):
                 src = full_contf if is_cont else full_nebularf
@@ -2014,9 +2014,15 @@ class GrizliBeamBackend(SpectralDataModel):
                     hdu[-3].header["EXTNAME"] = "MODEL"
                     add_hdu.append(hdu[-3])
                     line_flux_i = float(np.nansum(hdu[-3].data) * 1e-17)
+                    if not np.isfinite(line_flux_i):
+                        line_flux_i = 0.0
                     line_err_i = (
-                        line_flux_i / line.line_sn if line.line_sn > 0 else np.nan
+                        float(line_flux_i / line.line_sn)
+                        if np.isfinite(line.line_sn) and line.line_sn > 0
+                        else 0.0
                     )
+                    if not np.isfinite(line_err_i):
+                        line_err_i = 0.0
 
             saved_lines.append(line.name)
             if line_hdu is None:
