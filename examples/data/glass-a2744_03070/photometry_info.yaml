@@ -1,0 +1,88 @@
+jwst-nircam-f070w:
+  filt: F070W
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f070w_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f070w_var.fits
+jwst-nircam-f090w:
+  filt: F090W
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f090w_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f090w_var.fits
+jwst-nircam-f115w:
+  filt: F115W
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f115w_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f115w_var.fits
+jwst-nircam-f140m:
+  filt: F140M
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f140m_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f140m_var.fits
+jwst-nircam-f150w:
+  filt: F150W
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f150w_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f150w_var.fits
+jwst-nircam-f162m:
+  filt: F150W2
+  pupil: F162M
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f162m_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f162m_var.fits
+jwst-nircam-f182m:
+  filt: F182M
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f182m_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f182m_var.fits
+jwst-nircam-f200w:
+  filt: F200W
+  pupil: CLEAR
+  detector: NRCA1
+  instrument: NIRCAM
+  telescope: JWST
+  sci: binned_data/03070/conv_jwst-nircam-f200w_sci.fits
+  var: binned_data/03070/conv_jwst-nircam-f200w_var.fits
+hst-acs-f435w:
+  filt: F435W
+  pupil: UNKNOWN
+  detector: WFC
+  instrument: ACS
+  telescope: HST
+  sci: binned_data/03070/conv_hst-acs-f435w_sci.fits
+  var: binned_data/03070/conv_hst-acs-f435w_var.fits
+hst-acs-f606w:
+  filt: F606W
+  pupil: UNKNOWN
+  detector: WFC
+  instrument: ACS
+  telescope: HST
+  sci: binned_data/03070/conv_hst-acs-f606w_sci.fits
+  var: binned_data/03070/conv_hst-acs-f606w_var.fits
+hst-acs-f814w:
+  filt: F814W
+  pupil: UNKNOWN
+  detector: WFC
+  instrument: ACS
+  telescope: HST
+  sci: binned_data/03070/conv_hst-acs-f814w_sci.fits
+  var: binned_data/03070/conv_hst-acs-f814w_var.fits
