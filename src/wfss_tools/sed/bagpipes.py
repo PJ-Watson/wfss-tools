@@ -1,5 +1,6 @@
 """Stage 2 spatially-resolved 2D SED fitting using `bagpipes`."""
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -42,7 +43,12 @@ from wfss_tools.utils import (
     atomic_write_path,
 )
 from wfss_tools.utils import available_ram_bytes as get_available_ram_bytes
-from wfss_tools.utils import file_lock, limit_threadpools, redirect_object_logs
+from wfss_tools.utils import (
+    dumps_numpy_json,
+    file_lock,
+    limit_threadpools,
+    redirect_object_logs,
+)
 
 __all__ = ["BagpipesConfig", "Bagpipes2D"]
 
@@ -442,9 +448,7 @@ class Bagpipes2D(SEDFitter2D):
                 )
                 fitter = cls(obj_z=obj_z, config=config)
                 fitter.load_filters_from_names(filter_names=list(filt_names))
-                z_spec = fitter.fit_instructions["redshift"]
-                z_key = tuple(float(v) for v in np.atleast_1d(z_spec).ravel().tolist())
-                key = (z_key, int(fitter.n_samples), filt_names)
+                key = fitter._atlas_fingerprint(fitter.n_samples)
                 if key not in seen_keys:
                     ctx = (
                         redirect_object_logs(log_path)
@@ -636,6 +640,19 @@ class Bagpipes2D(SEDFitter2D):
 
         return self.filter_list
 
+    def _atlas_fingerprint(self, n_samples: int | float) -> str:
+        """
+        Return a short deterministic hash of model, filters, size, and seed.
+        """
+        payload = {
+            "fit_instructions": self.fit_instructions,
+            "filters": [Path(f).stem for f in self.filter_list or ()],
+            "n_samples": int(n_samples),
+            "seed": int(self.seed) if self.seed is not None else None,
+        }
+        canonical = dumps_numpy_json(payload, sort_keys=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
     def gen_atlas(
         self,
         atlas_name: str | None = None,
@@ -705,7 +722,8 @@ class Bagpipes2D(SEDFitter2D):
             else:
                 z_lo = redshift_spec[0]
                 z_hi = redshift_spec[-1]
-            self.atlas_name = f"z_{z_lo}_{z_hi}_{eff_n_samples:.2E}"
+            fingerprint = self._atlas_fingerprint(eff_n_samples)
+            self.atlas_name = f"z_{z_lo}_{z_hi}_{eff_n_samples:.2E}_{fingerprint}"
         else:
             self.atlas_name = atlas_name
         self.atlas_path = self.atlas_dir / f"{self.atlas_name}.hdf5"

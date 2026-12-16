@@ -500,7 +500,7 @@ def _numpy_json_object_hook(data_dict: dict[str, Any]) -> Any:
     return data_dict
 
 
-def dumps_numpy_json(data: dict[str, Any]) -> str:
+def dumps_numpy_json(data: dict[str, Any], *, sort_keys: bool = False) -> str:
     """
     Serialise a dictionary containing NumPy objects and tuples to JSON.
 
@@ -510,13 +510,20 @@ def dumps_numpy_json(data: dict[str, Any]) -> str:
         The dictionary to serialise. May contain nested `~numpy.ndarray`
         objects, NumPy scalars, `tuple` instances, and `~pathlib.Path`
         objects.
+    sort_keys : bool, optional
+        If ``True``, sort dictionary keys in the output JSON string for
+        deterministic serialisation. Default is ``False``.
 
     Returns
     -------
     str
         A JSON-formatted string preserving array dtypes and tuples.
     """
-    return json.dumps(_encode_json_tuples(data), default=_numpy_json_default)
+    return json.dumps(
+        _encode_json_tuples(data),
+        default=_numpy_json_default,
+        sort_keys=sort_keys,
+    )
 
 
 def loads_numpy_json(raw: str) -> dict[str, Any]:
