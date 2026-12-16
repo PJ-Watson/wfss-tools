@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -202,6 +203,8 @@ class GrizliTemplateSampler(TemplateSampler):
         self.temp_is_line = self.temp_is_line[ok_temp]
 
         self.Ntemp = self.temp_flux_arr.shape[0]
+        self._last_all_models: NDArray[np.int_] | None = None
+        self._warned_truncation: bool = False
 
     def gen_all_spectra_from_seeds(
         self,
@@ -215,27 +218,52 @@ class GrizliTemplateSampler(TemplateSampler):
 
         Templates indexed by ``model_seeds`` in `self.temp_flux_arr` are
         tiled across all regions in `self.posterior_ids` and stored in
-        `self.model_spectra`.
+        `self.model_spectra`. Padding slots (negative indices, including
+        any cross-region ``extra_region_idxs`` / ``n_extra_samples``
+        slots) are zero-filled so the output row count always matches the
+        shape expected by `MultiRegionFit`.
 
         Parameters
         ----------
         model_seeds : NDArray[np.int_]
-            A 1D array of sample indices in `self.temp_flux_arr`.
+            A 1D array of sample indices in `self.temp_flux_arr`. Negative
+            indices produce zero spectra.
         extra_region_idxs : NDArray[np.int_] | None, optional
-            Accepted for compatibility with `TemplateSampler`; currently
-            unused by this subclass. By default ``None``.
+            Optional shifted region indices; each entry adds
+            ``n_extra_samples`` zero-padded columns per region to match
+            `MultiRegionFit` shape expectations. By default ``None``.
         n_extra_samples : int, optional
-            Accepted for compatibility with `TemplateSampler`; currently
-            unused by this subclass. By default ``0``.
+            Number of extra samples per entry in ``extra_region_idxs``.
+            By default ``0``.
         **kwargs : Any
             Any additional keyword arguments.
         """
 
-        del extra_region_idxs, n_extra_samples
+        del kwargs
+        model_seeds = np.atleast_1d(np.asarray(model_seeds, dtype=int))
+        n_extra = (
+            len(extra_region_idxs) * int(n_extra_samples)
+            if extra_region_idxs is not None
+            and len(extra_region_idxs) > 0
+            and n_extra_samples > 0
+            else 0
+        )
+        if n_extra > 0:
+            row_seeds = np.concatenate([model_seeds, np.full(n_extra, -1, dtype=int)])
+        else:
+            row_seeds = model_seeds
 
-        all_models = np.tile(model_seeds, (len(self.posterior_ids), 1))
+        all_models = np.tile(row_seeds, (len(self.posterior_ids), 1))
+        self._last_all_models = all_models
+        self.last_model_ids = all_models
 
-        self.model_spectra = self.temp_flux_arr[all_models.ravel()]
+        flat_models = all_models.ravel()
+        out = np.zeros(
+            (flat_models.size, len(self.spec_wavs)), dtype=self.temp_flux_arr.dtype
+        )
+        valid = (flat_models >= 0) & (flat_models < self.Ntemp)
+        out[valid] = self.temp_flux_arr[flat_models[valid]]
+        self.model_spectra = out
 
     def gen_emline_spectra(
         self,
@@ -247,7 +275,9 @@ class GrizliTemplateSampler(TemplateSampler):
 
         Selects matching narrow, broad, and AGN line templates from
         `self.temp_flux_arr` (zeroing out continuum and unselected lines),
-        tiles them across `self.posterior_ids`, and stores the result in
+        maps them onto the active model selection stored from
+        `gen_all_spectra_from_seeds` (or tiles all templates if no
+        selection is active), and stores the result in
         `self.model_emline_spectra`.
 
         Parameters
@@ -255,10 +285,11 @@ class GrizliTemplateSampler(TemplateSampler):
         emline : str | ArrayLike | None
             The `grizli` name(s) of one or more emission lines (e.g.
             ``"Ha"``, ``"OIII-5007"``, ``"Hb"``) to retain in the output
-            spectra. If ``"line Ha"`` is present, ``"line NII"`` is also
-            included; ``"OIII-5007"`` is mapped to ``"OIII"``. If
-            ``None``, all emission line templates indicated by
-            `self.temp_is_line` are included.
+            spectra. If ``"Ha"`` is present, ``"NII"`` is also included;
+            line aliases such as ``"OIII-5007"``, ``"OIII-4959"``, and
+            ``"SIII-9530"``/``"SIII-9068"`` fall back to ``"OIII"`` and
+            ``"SIII"``. If ``None``, all emission line templates indicated
+            by `self.temp_is_line` are included.
         cpu_count : int or None, optional
             Accepted for interface parity with `BagpipesTemplateSampler`;
             unused because empirical template selection is vectorised
@@ -270,23 +301,49 @@ class GrizliTemplateSampler(TemplateSampler):
             line_mask = self.temp_is_line
         else:
             line_mask = np.zeros_like(self.temp_names, dtype=bool)
-            emline = np.atleast_1d(emline)
-            if "line Ha" in emline:
-                emline = np.concatenate([emline, ["line NII"]])
-            for e in emline:
-                if e == "OIII-5007":
-                    e = "OIII"
-                line_mask |= np.isin(
-                    self.temp_names, [f"line {e}", f"line broad {e}", f"line agn {e}"]
-                )
+            raw_lines = [
+                str(e).removeprefix("line ").strip() for e in np.atleast_1d(emline)
+            ]
+            expanded: list[str] = []
+            for name in raw_lines:
+                expanded.append(name)
+                if name == "Ha":
+                    expanded.append("NII")
+
+            alias_map = {
+                "OIII-5007": ("OIII",),
+                "OIII-4959": ("OIII",),
+                "SIII-9530": ("SIII-9531", "SIII"),
+                "SIII-9531": ("SIII",),
+                "SIII-9068": ("SIII",),
+            }
+            for name in expanded:
+                direct = [f"line {name}", f"line broad {name}", f"line agn {name}"]
+                matched = np.isin(self.temp_names, direct)
+                if not np.any(matched) and name in alias_map:
+                    for alt in alias_map[name]:
+                        matched |= np.isin(
+                            self.temp_names,
+                            [f"line {alt}", f"line broad {alt}", f"line agn {alt}"],
+                        )
+                line_mask |= matched
 
         emline_temps = np.zeros_like(self.temp_flux_arr)
         emline_temps[line_mask] = self.temp_flux_arr[line_mask]
 
-        self.model_emline_spectra = np.tile(
-            emline_temps,
-            (len(self.posterior_ids), 1),
-        )
+        if getattr(self, "_last_all_models", None) is not None:
+            flat_models = self._last_all_models.ravel()
+            out = np.zeros(
+                (flat_models.size, len(self.spec_wavs)), dtype=emline_temps.dtype
+            )
+            valid = (flat_models >= 0) & (flat_models < self.Ntemp)
+            out[valid] = emline_temps[flat_models[valid]]
+            self.model_emline_spectra = out
+        else:
+            self.model_emline_spectra = np.tile(
+                emline_temps,
+                (len(self.posterior_ids), 1),
+            )
 
         return
 
@@ -297,7 +354,8 @@ class GrizliTemplateSampler(TemplateSampler):
         Construct a list of model seeds for a given iteration.
 
         This class does not implement stochastic model variation, so each
-        iteration returns sequential template indices starting from ``0``.
+        iteration returns sequential template indices starting from ``0``,
+        padded with ``-1`` if ``n_samples`` exceeds `self.Ntemp`.
 
         Parameters
         ----------
@@ -315,16 +373,26 @@ class GrizliTemplateSampler(TemplateSampler):
         Returns
         -------
         model_seeds : NDArray[np.int_]
-            The 1D array of template indices.
+            The 1D array of template indices of length ``n_samples``.
         extra_region_idxs : NDArray[np.int_]
             A zero-filled 1D array of length ``n_extra_regions``.
         """
+        del iter_seed, kwargs
+        n_req = int(n_samples)
+        n_use = min(n_req, self.Ntemp)
+        if n_use < self.Ntemp and not getattr(self, "_warned_truncation", False):
+            warnings.warn(
+                f"`GrizliTemplateSampler` has {self.Ntemp} templates, but "
+                f"`n_samples={n_req}` only selects the first {n_use}. "
+                f"Set `n_region_samples >= {self.Ntemp}` to fit all templates.",
+                UserWarning,
+                stacklevel=2,
+            )
+            self._warned_truncation = True
 
-        return np.arange(self.temp_flux_arr.shape[0])[:n_samples].astype(int), np.zeros(
-            n_extra_regions, dtype=int
-        )
-
-        # self.initialise_process_pool(self.cpu_count)
+        seeds = np.full(n_req, -1, dtype=int)
+        seeds[:n_use] = np.arange(n_use, dtype=int)
+        return seeds, np.zeros(int(n_extra_regions), dtype=int)
 
     def to_hdf5(self, group: h5py.Group) -> None:
         """
@@ -356,6 +424,10 @@ class GrizliTemplateSampler(TemplateSampler):
             "temp_flux_arr", data=self.temp_flux_arr, compression="gzip"
         )
         group.create_dataset("temp_is_line", data=self.temp_is_line)
+        if getattr(self, "_last_all_models", None) is not None:
+            group.create_dataset(
+                "last_all_models", data=np.asarray(self._last_all_models, dtype=int)
+            )
 
     @classmethod
     def from_hdf5(cls, group: h5py.Group, cpu_count: int = 1) -> Self:
@@ -384,6 +456,7 @@ class GrizliTemplateSampler(TemplateSampler):
             seed=int(group.attrs.get("seed", 2744)),
         )
         obj.cpu_count = resolve_n_cores(cpu_count)
+        obj.cache_all_spectra = True
         obj.veldisp = float(group.attrs["veldisp"])
         obj.posterior_ids = list(group["posterior_ids"].asstr()[:])
         obj.temp_names = group["temp_names"].asstr()[:]
@@ -391,4 +464,9 @@ class GrizliTemplateSampler(TemplateSampler):
         obj.temp_flux_arr = group["temp_flux_arr"][:]
         obj.temp_is_line = group["temp_is_line"][:].astype(bool)
         obj.Ntemp = obj.temp_flux_arr.shape[0]
+        obj._last_all_models = (
+            group["last_all_models"][:] if "last_all_models" in group else None
+        )
+        obj.last_model_ids = obj._last_all_models
+        obj._warned_truncation = False
         return obj
