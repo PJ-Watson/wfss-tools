@@ -42,6 +42,7 @@ from wfss_tools.imaging.reproject import (
     reproject_subpixel,
 )
 from wfss_tools.utils import (
+    atomic_copy,
     atomic_write_path,
     limit_threadpools,
     parse_filter_from_header,
@@ -92,14 +93,16 @@ def match_photutils(
         this should reproduce ``target_psf``.
     """
 
-    if isinstance(source_psf, PathLike):
+    if isinstance(source_psf, (PathLike, str)):
         source_psf = fits.getdata(source_psf)
+    source_psf = np.asarray(source_psf, dtype=float).copy()
     if oversample != 1:
         source_psf = zoom(source_psf, oversample)
     source_psf /= source_psf.sum()
 
-    if isinstance(target_psf, PathLike):
+    if isinstance(target_psf, (PathLike, str)):
         target_psf = fits.getdata(target_psf)
+    target_psf = np.asarray(target_psf, dtype=float).copy()
     if oversample != 1:
         target_psf = zoom(target_psf, oversample)
     target_psf /= target_psf.sum()
@@ -111,7 +114,8 @@ def match_photutils(
 
     phot_kernel /= phot_kernel.sum()
     if out_path is not None:
-        fits.writeto(out_path, data=phot_kernel)
+        with atomic_write_path(out_path) as tmp_out:
+            fits.writeto(tmp_out, data=phot_kernel, overwrite=True)
     return phot_kernel
 
 
@@ -317,17 +321,40 @@ def reproject_and_convolve(
         from astropy.convolution import convolve_fft as conv_fn
     elif convolve_method == "direct":
         from astropy.convolution import convolve as conv_fn
-
-    orig_images = np.atleast_1d(orig_images).ravel()
-    psfs = np.atleast_1d(psfs).ravel()
-    if new_names is None:
-        new_names = [None] * len(orig_images)
     else:
-        new_names = np.atleast_1d(new_names).ravel()
+        raise ValueError(
+            f"Invalid convolve_method '{convolve_method}'. "
+            "Must be 'fft' or 'direct'."
+        )
 
+    if psf_method not in {"pypher", "photutils"}:
+        raise ValueError(
+            f"Invalid psf_method '{psf_method}'. Must be 'pypher' or 'photutils'."
+        )
+
+    orig_images_list = (
+        [orig_images] if isinstance(orig_images, (str, PathLike)) else list(orig_images)
+    )
+    if psfs is None:
+        psfs_list: list[Any] = [None] * len(orig_images_list)
+    elif isinstance(psfs, (str, PathLike)) or (
+        isinstance(psfs, np.ndarray) and psfs.ndim == 2
+    ):
+        psfs_list = [psfs]
+    else:
+        psfs_list = list(psfs)
+
+    if new_names is None:
+        new_names_list: list[str | None] = [None] * len(orig_images_list)
+    elif isinstance(new_names, str):
+        new_names_list = [new_names]
+    else:
+        new_names_list = list(new_names)
+
+    target_is_path = isinstance(psf_target, (str, PathLike))
     return_paths = []
 
-    for i, (o, p, n) in enumerate(zip(orig_images, psfs, new_names)):
+    for o, p, n in zip(orig_images_list, psfs_list, new_names_list):
         out_path = out_dir
         if n is not None:
             out_path = out_path / n
@@ -339,10 +366,15 @@ def reproject_and_convolve(
             return_paths.append(None)
             continue
 
-        p = Path(p)
-        psf_target = Path(psf_target)
+        p_is_path = isinstance(p, (str, PathLike))
+        if p_is_path and target_is_path:
+            same_psf = Path(p).stem == Path(psf_target).stem
+        elif not p_is_path and not target_is_path:
+            same_psf = np.array_equal(p, psf_target)
+        else:
+            same_psf = False
 
-        if p.stem == psf_target.stem:
+        if same_psf:
             conv_path = repr_path.with_name(repr_path.name.replace("repr_", "conv_"))
             if conv_path.is_file():
                 print(f"'{conv_path.name}' already exists. Skipping.")
@@ -350,33 +382,43 @@ def reproject_and_convolve(
                 print(
                     "Target PSF is the same as source PSF. Copying file without convolving."
                 )
-                import shutil
-
-                shutil.copy(repr_path, conv_path)
+                atomic_copy(repr_path, conv_path, skip_if_identical=False)
 
             if (not save_unconvolved) and (repr_path != conv_path):
                 repr_path.unlink(missing_ok=True)
             return_paths.append(conv_path)
             continue
 
-        if (out_path.parent / f"{p.stem}_matched_{psf_target.stem}.fits").is_file():
-            kernel = fits.getdata(
-                out_path.parent / f"{p.stem}_matched_{psf_target.stem}.fits"
+        psf_match_kwargs = dict(psf_match_kw or {})
+        psf_match_kwargs.setdefault("oversample", oversample)
+
+        if p_is_path and target_is_path:
+            kernel_path = (
+                out_dir / f"{Path(p).stem}_matched_{Path(psf_target).stem}.fits"
             )
-        else:
-            psf_match_kwargs = dict(psf_match_kw or {})
-            psf_match_kwargs.setdefault("oversample", oversample)
-            if psf_method == "pypher":
+            if kernel_path.is_file():
+                kernel = fits.getdata(kernel_path)
+            elif psf_method == "pypher":
                 kernel = match_pypher(
-                    p,
-                    psf_target,
-                    out_path=out_path.parent
-                    / f"{p.stem}_matched_{psf_target.stem}.fits",
+                    Path(p),
+                    Path(psf_target),
+                    out_path=kernel_path,
                     **psf_match_kwargs,
                 )
             else:
+                kernel = match_photutils(
+                    Path(p),
+                    Path(psf_target),
+                    out_path=kernel_path,
+                    **psf_match_kwargs,
+                )
+        else:
+            if psf_method == "pypher":
+                kernel = match_pypher(p, psf_target, **psf_match_kwargs)
+            else:
                 kernel = match_photutils(p, psf_target, **psf_match_kwargs)
 
+        kernel = np.asarray(kernel, dtype=float)
         kernel /= kernel.sum()
 
         conv_path = repr_path.with_name(repr_path.name.replace("repr_", "conv_"))
@@ -385,11 +427,13 @@ def reproject_and_convolve(
         else:
             with fits.open(repr_path) as repr_hdul:
                 conv_data = conv_fn(repr_hdul[0].data, kernel)
-                fits.writeto(
-                    conv_path,
-                    data=conv_data,
-                    header=repr_hdul[0].header,
-                )
+                with atomic_write_path(conv_path) as tmp_conv:
+                    fits.writeto(
+                        tmp_conv,
+                        data=conv_data,
+                        header=repr_hdul[0].header,
+                        overwrite=True,
+                    )
         if (not save_unconvolved) and (repr_path != conv_path):
             repr_path.unlink(missing_ok=True)
         return_paths.append(conv_path)
