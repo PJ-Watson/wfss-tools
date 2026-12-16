@@ -93,10 +93,16 @@ override_SS05 = [  # override SS05 to allow docstrings starting with these words
 [tool.setuptools_scm]
 version_file = "src/wfss_tools/_version.py"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]
 
 [dependency-groups]
 dev = [
     "pre-commit>=4.5"
+]
+test = [
+    "pytest>=8.0",
 ]
 docs = [
     "sphinx-copybutton>=0.5",
