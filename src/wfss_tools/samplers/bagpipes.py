@@ -11,6 +11,7 @@ from typing import Any, Self
 import h5py
 import numpy as np
 from bagpipes import config
+from bagpipes.utils import parse_fit_instructions
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, air_to_vac
 
 # Grizli is much faster, but shouldn't be a required dependency
@@ -212,7 +213,7 @@ class BagpipesTemplateSampler(TemplateSampler):
         self.base_rng = np.random.Generator(np.random.PCG64(self.seed))
 
         self.posterior_ids = posterior_ids
-        self.posterior_dir = posterior_dir
+        self.posterior_dir = Path(posterior_dir) if posterior_dir is not None else None
         self.cpu_count = resolve_n_cores(cpu_count)
 
         self.cache_all_spectra = cache_all_spectra
@@ -258,7 +259,13 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         self.param_names = self.dummy_spec_gen.params
 
-        posterior_paths = [posterior_dir / f"{i}.h5" for i in self.posterior_ids]
+        if self.posterior_dir is None:
+            raise ValueError(
+                "`posterior_dir` must be supplied to initialise "
+                "`BagpipesTemplateSampler`."
+            )
+
+        posterior_paths = [self.posterior_dir / f"{i}.h5" for i in self.posterior_ids]
         if self.cpu_count <= 1 or len(posterior_paths) <= 1:
             params_lists = [self.load_model_params(p) for p in posterior_paths]
         else:
@@ -753,6 +760,29 @@ class BagpipesTemplateSampler(TemplateSampler):
             if "redshift" in self.param_names:
                 z_idx = int((np.array(self.param_names) == "redshift").argmax())
                 model_redshifts = unique_params[:, z_idx]
+            elif (
+                "redshift" in self.model_comp
+                and np.ndim(self.model_comp["redshift"]) == 0
+            ):
+                model_redshifts = np.full(
+                    len(unique_params),
+                    float(self.model_comp["redshift"]),
+                    dtype=np.float64,
+                )
+            elif (
+                "redshift" in self.fit_instructions
+                and np.ndim(self.fit_instructions["redshift"]) == 0
+            ):
+                model_redshifts = np.full(
+                    len(unique_params),
+                    float(self.fit_instructions["redshift"]),
+                    dtype=np.float64,
+                )
+            else:
+                raise ValueError(
+                    "Could not determine model redshifts from `param_names`, "
+                    "`model_comp`, or `fit_instructions`."
+                )
 
             # Find the exact index of each emission line name
             # (order must be preserved)
@@ -934,10 +964,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         with h5py.File(posterior_path, "r") as test_post:
             fit_info_str = test_post.attrs["fit_instructions"]
-            fit_info_str = fit_info_str.replace("array", "np.array")
-            fit_info_str = fit_info_str.replace("float", "np.float")
-            fit_info_str = fit_info_str.replace("np.np.", "np.")
-            fit_instructions = eval(fit_info_str)
+            fit_instructions = parse_fit_instructions(fit_info_str)
 
         return fit_instructions
 
