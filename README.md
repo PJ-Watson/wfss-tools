@@ -91,7 +91,7 @@ Probably, especially for the core package without the `[grizli]` extra. If you i
 
 If you make use of `wfss-tools` in a publication, please cite the original article describing the package (at that time named `niriss-tools`):
 
-[![DOI](https://img.shields.io/badge/10.1051%2F0004--6361%2F202661386?label=DOI)](https://doi.org/10.1051/0004-6361/202661386)
+[![DOI](https://img.shields.io/static/v1?label=DOI&message=10.1051/0004-6361/202661386&color=blue)](https://doi.org/10.1051/0004-6361/202661386)
 
 Depending on which backends are used, I would recommend also citing the relevant publications for those dependencies (e.g. `grizli`, `bagpipes`).
 
