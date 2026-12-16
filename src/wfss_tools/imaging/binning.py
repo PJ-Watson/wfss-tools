@@ -144,7 +144,7 @@ def constrained_adaptive(
     noise: ArrayLike,
     bin_diameter: float = 4,
     target_sn: float = 100,
-    plot: bool = True,
+    plot: bool = False,
     mask: ArrayLike | None = None,
     use_hex: bool = True,
 ) -> tuple[ArrayLike, int, ArrayLike, ArrayLike]:
@@ -172,7 +172,7 @@ def constrained_adaptive(
         some scatter on the S/N achieved through adaptive tessellation.
     plot : bool, optional
         Show a comparison of the binned and unbinned data, alongside the
-        S/N and bin maps. By default ``True``.
+        S/N and bin maps. By default ``False``.
     mask : ArrayLike | None, optional
         Values in the input signal and noise to mask out, i.e. where
         ``mask==True`` will not be included in the binned data.

@@ -93,7 +93,7 @@ def gen_new_wcs(
             padding = (padding, padding)
 
         padded_wcs = pad_wcs(min_wcs, padding)
-        padded_shape = (min_shape[0] + padding[1] * 2, min_shape[1] + padding[0] * 2)
+        padded_shape = (min_shape[0] + padding[0] * 2, min_shape[1] + padding[1] * 2)
 
         new_wcs, new_shape = find_optimal_celestial_wcs(
             (padded_shape, padded_wcs), resolution=resolution
@@ -174,6 +174,11 @@ def pad_wcs(
         The output (padded) WCS.
     """
 
+    if np.ndim(padding) == 0:
+        pad_y = pad_x = int(padding)
+    else:
+        pad_y, pad_x = int(padding[0]), int(padding[1])
+
     wcs_out = wcs_in.deepcopy()
 
     is_new = True
@@ -182,19 +187,19 @@ def pad_wcs(
             is_new = False
             value = wcs_out.__getattribute__(attr)
             if value is not None:
-                wcs_out.__setattr__(attr, value + 2 * padding[1])
+                wcs_out.__setattr__(attr, value + 2 * pad_x)
 
     for attr in ["naxis2", "_naxis2"]:
         if hasattr(wcs_out, attr):
             is_new = False
             value = wcs_out.__getattribute__(attr)
             if value is not None:
-                wcs_out.__setattr__(attr, value + 2 * padding[0])
+                wcs_out.__setattr__(attr, value + 2 * pad_y)
 
     # Handle changing astropy.wcs.WCS attributes
     if is_new:
-        wcs_out._naxis[0] += 2 * padding[1]
-        wcs_out._naxis[1] += 2 * padding[0]
+        wcs_out._naxis[0] += 2 * pad_x
+        wcs_out._naxis[1] += 2 * pad_y
 
         wcs_out.naxis1, wcs_out.naxis2 = wcs_out._naxis
     else:
@@ -203,21 +208,20 @@ def pad_wcs(
 
     # Mutable attribute of `astropy.wcs.wcsprm`
     wcs_out.wcs.crpix = np.array(
-        [wcs_out.wcs.crpix[0] + padding[1], wcs_out.wcs.crpix[1] + padding[0]]
+        [wcs_out.wcs.crpix[0] + pad_x, wcs_out.wcs.crpix[1] + pad_y]
     )
 
     # Pad CRPIX for SIP
     for wcs_ext in [wcs_out.sip]:
         if wcs_ext is not None:
-            wcs_ext.crpix[0] += np.array(
-                [wcs_ext.crpix[0] + padding[1], wcs_ext.crpix[1] + padding[0]]
-            )
+            wcs_ext.crpix[0] += pad_x
+            wcs_ext.crpix[1] += pad_y
 
     # Pad CRVAL for Lookup Table, if necessary (e.g., ACS)
     for wcs_ext in [wcs_out.cpdis1, wcs_out.cpdis2, wcs_out.det2im1, wcs_out.det2im2]:
         if wcs_ext is not None:
             wcs_ext.crval = np.array(
-                [wcs_ext.crval[0] + padding[1], wcs_ext.crval[1] + padding[0]]
+                [wcs_ext.crval[0] + pad_x, wcs_ext.crval[1] + pad_y]
             )
 
     return wcs_out
@@ -452,6 +456,7 @@ def reproject_image(
     ``method=interp`` and ``order="nearest-neighbour"``.
     """
 
+    output_path = Path(output_path)
     if output_path.is_dir():
         _path = deepcopy(Path(input_path))
         if _path.suffix == ".gz":
@@ -512,39 +517,31 @@ def reproject_image(
             out_hdr.update(hdr_partial)
 
             if preliminary_buffer is not None:
+                ny_out, nx_out = output_shape
                 corners = np.array(
                     [
                         [-preliminary_buffer, -preliminary_buffer],
-                        [-preliminary_buffer, output_shape[1] + preliminary_buffer],
-                        [
-                            preliminary_buffer + output_shape[0],
-                            output_shape[1] + preliminary_buffer,
-                        ],
-                        [preliminary_buffer + output_shape[0], -preliminary_buffer],
-                    ]
+                        [-preliminary_buffer, ny_out + preliminary_buffer],
+                        [nx_out + preliminary_buffer, ny_out + preliminary_buffer],
+                        [nx_out + preliminary_buffer, -preliminary_buffer],
+                    ],
+                    dtype=float,
                 )
 
                 orig_wcs = WCS(orig_hdul[input_hdu_index].header.copy())
+                ny_orig, nx_orig = orig_hdul[input_hdu_index].data.shape
 
                 proj_corners = wcs_utils.pixel_to_pixel(
                     output_wcs, orig_wcs, *corners.T
                 )
                 crop_slice = (
                     slice(
-                        int(np.nanmax([np.nanmin(proj_corners[1]), 0])),
-                        int(
-                            np.nanmin(
-                                [np.nanmax(proj_corners[1]), orig_wcs.array_shape[1]]
-                            )
-                        ),
+                        max(int(np.floor(np.nanmin(proj_corners[1]))), 0),
+                        min(int(np.ceil(np.nanmax(proj_corners[1]))), ny_orig),
                     ),
                     slice(
-                        int(np.nanmax([np.nanmin(proj_corners[0]), 0])),
-                        int(
-                            np.nanmin(
-                                [np.nanmax(proj_corners[0]), orig_wcs.array_shape[0]]
-                            )
-                        ),
+                        max(int(np.floor(np.nanmin(proj_corners[0]))), 0),
+                        min(int(np.ceil(np.nanmax(proj_corners[0]))), nx_orig),
                     ),
                 )
             out_dtype = orig_hdul[input_hdu_index].data.dtype
