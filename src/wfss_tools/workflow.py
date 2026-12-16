@@ -717,18 +717,18 @@ class BatchMultiRegionManager:
     Executes Stages 1, 2, and 3 across a batch of galaxies as barriered
     stages:
 
-    1. **Stage 1 (`imaging`)**: Direct image alignment and spatial binning
-       in a worker pool.
-    2a. **Stage 2a (`sed_prepare`)**: Optional plugin-defined sequential
-        preparation (e.g. building unique shared model atlases) via
-        `SEDFitter2D.prepare_batch`.
-    2b. **Stage 2b (`sed_fit`)**: Plugin-planned SED fitting. This can be
-        either parallel per-galaxy workers ordered by descending
-        ``n_regions`` (longest-processing-time first, or LPT) or a
-        plugin's joint `SEDFitter2D.fit_batch` implementation.
-    3. **Stage 3 (`fitting`)**: LPT-scheduled parallel multi-region grism
-       fits, delegated through `SpectralDataModel` resource planning and
-       cache warmup hooks.
+    - **Stage 1 (``imaging``)**: Direct image alignment and spatial binning
+      in a worker pool.
+    - **Stage 2a (``sed_prepare``)**: Optional plugin-defined sequential
+      preparation (e.g. building unique shared model atlases) via
+      `SEDFitter2D.prepare_batch`.
+    - **Stage 2b (``sed_fit``)**: Plugin-planned SED fitting. This can be
+      either parallel per-galaxy workers ordered by descending
+      ``n_regions`` (longest-processing-time first, or LPT) or a plugin's
+      joint `SEDFitter2D.fit_batch` implementation.
+    - **Stage 3 (``fitting``)**: LPT-scheduled parallel multi-region grism
+      fits, delegated through `SpectralDataModel` resource planning and
+      cache warmup hooks.
 
     Parameters
     ----------

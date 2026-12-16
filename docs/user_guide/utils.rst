@@ -21,8 +21,26 @@ across all stages of ``wfss-tools``:
   :func:`~wfss_tools.utils.dumps_numpy_json` and
   :func:`~wfss_tools.utils.loads_numpy_json` for lossless HDF5 attribute
   round-tripping of ``ndarray`` objects, scalars, ``tuple`` values, and paths.
-- **Logging**: :func:`~wfss_tools.utils.log_with_offset` alongside ANSI line
-  controls ``LINE_UP`` and ``LINE_CLEAR``, enabling compact terminal logging.
+- **Concurrency, RAM & runtime setup**:
+  :func:`~wfss_tools.utils.limit_threadpools` and
+  :func:`~wfss_tools.utils.pin_worker_threads` (governing the thread environment
+  variables in ``THREAD_ENV_VARS``),
+  :func:`~wfss_tools.utils.configure_headless_matplotlib`,
+  :func:`~wfss_tools.utils.configure_worker_environment`,
+  :func:`~wfss_tools.utils.get_mp_context`,
+  :func:`~wfss_tools.utils.available_ram_bytes`, and
+  :func:`~wfss_tools.utils.warmup_numba_cache`.
+- **Atomic file I/O & locking**:
+  :func:`~wfss_tools.utils.atomic_write_path`,
+  :func:`~wfss_tools.utils.atomic_copy`, and
+  :func:`~wfss_tools.utils.file_lock` for safe multi-process file updates.
+- **Plugin registry helper**: :func:`~wfss_tools.utils.resolve_plugin_class`
+  for registry lookup with lazy optional-dependency imports.
+- **Logging & progress control**: :func:`~wfss_tools.utils.log_with_offset`,
+  :func:`~wfss_tools.utils.object_log_path`,
+  :func:`~wfss_tools.utils.redirect_object_logs`, and
+  :func:`~wfss_tools.utils.tqdm_disabled`, alongside ANSI line controls
+  ``LINE_UP`` and ``LINE_CLEAR``.
 
 
 Reference/API

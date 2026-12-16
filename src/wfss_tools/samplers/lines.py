@@ -1,4 +1,4 @@
-"""Emission-line wavelength tables and filter wavelength coverage helpers."""
+"""Emission-line wavelength tables."""
 
 import numpy as np
 
