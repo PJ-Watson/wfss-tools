@@ -1,0 +1,60 @@
+# Example configuration for ID 3070 (GLASS-JWST A2744, z = 1.34606)
+
+[workflow]
+title = "MultiRegion Grism Configuration (ID 3070 Reference)"
+field_name = "glass-a2744"      # Survey / field name
+seed = 2744                     # Shared PRNG seed across Stages 2 and 3
+
+[paths]
+root_dir = "."                  # Resolved relative to the working/example directory
+out_dir = "."                   # Directory for binned_data/, sed_fitting/, and multiregion/
+extractions_dir = "binned_data" # Directory containing pre-stacked *beams.fits
+info_dict = "photometry_info.yaml"
+
+[resources]
+n_cores = 8                     # Shared CPU core budget across workflow stages
+
+[imaging]
+bin_scheme = "colour"           # Spatial binning scheme ("colour", "hexbin", or "powerbin")
+target_sn = 10                  # Target S/N per spatial bin
+sn_filter = "jwst-nircam-f150w" # Reference band used for S/N estimation
+bin_diameter = 3                # Minimum pixel bin diameter (where supported)
+bin_kwargs = { }                # [optional] Extra keyword arguments for binning
+
+[backend]
+type = "grizli_multibeam"       # Observational SpectralDataModel backend
+
+[backend.grizli_multibeam]
+multibeam_kwargs = { }          # [optional] Keyword overrides for MultiBeam
+stack_beam_kwargs = { cluster_beams = true }
+pline = { pixscale = 0.06, pixfrac = 0.8, size = 5, kernel = "square" }
+
+[sed]
+method = "bagpipes"             # Stage 2 SED fitting backend ("bagpipes", "none"/"empirical"/"grizli", or custom)
+z_range = 0.0025                # Half-width of redshift prior around obj_z
+overwrite_fit = false           # Reuse existing SED fit outputs if present
+
+[sed.bagpipes]
+sfh_type = "continuity"         # Star-formation history parameterisation
+min_age_bin = 20                # Minimum age bin width (Myr) for continuity SFH
+num_age_bins = 5                # Number of age bins for continuity SFH
+n_atlas_samples = 50_000        # Production reference atlas size (50,000 models)
+remake_atlas = false            # Reuse existing atlas if present
+atlas_dir = ""                  # [optional] Shared directory for bagpipes model atlases
+
+[sampler]
+veldisp = 50.0                  # Assumed nebular velocity dispersion (km/s)
+cache_all_spectra = false       # Cache generated spectra across iterations
+
+[fitting]
+n_region_samples = 5            # Posterior samples drawn per spatial bin
+n_iters = 50                    # Production reference number of fitting iterations
+n_shifted = 5                   # Number of additional shifted regions sampled per iter
+save_lines = true               # Write drizzled 2D emission-line FITS and PNG maps
+save_stacks = true              # Write 2D and 1D stacked spectral summaries
+overwrite = false               # Reuse existing multiregion archive if present
+
+[fitting.nnls]
+method = "adelie"               # Solver backend ("adelie" or "scipy")
+iters = [1000, 100_000]         # NNLS iteration limits (coarse draw -> best-fit refit)
+tol = [1e-6, 1e-10]             # NNLS convergence tolerances

@@ -1,45 +1,152 @@
-# This is an example configuration file, which stores the settings used previously.
+# =============================================================================
+# wfss-tools Complete Reference Configuration (Two-Layer Plugin Schema)
+# =============================================================================
+# Core tables ([workflow], [paths], [resources], [imaging], [fitting], plus the
+# core envelopes of [backend], [sed], [sampler]) are validated by
+# `wfss_tools.config`. Plugin-specific options live under namespaced subtables
+# (e.g. [backend.grizli_multibeam], [sed.bagpipes], [sampler.bagpipes]) owned
+# by each plugin dataclass.
+#
+# Keys whose defaults are `None` in Python (TOML has no null literal) are shown
+# commented out; uncomment them to override the automatic/inherited behaviour.
 
-title = "MultiRegion Grism Configuration"
+# -----------------------------------------------------------------------------
+# Top-level workflow metadata & shared PRNG seed (wfss_tools.workflow)
+# -----------------------------------------------------------------------------
+[workflow]
+title = ""                      # Descriptive configuration label (informational only)
+field_name = ""                 # Survey/field prefix used in filenames and beam metadata
+seed = 2744                     # Base PRNG seed shared across Stages 2 and 3 unless overridden
 
-[files]
-root_dir = "/media/sharedData/data/2025_08_05_glass-a2744" # The root dir, from which all other paths will be resolved
-out_dir = "glass_niriss_bcgs/reduction_v5" # The directory to use for all output files
-extractions_dir = "grizli_home/Extractions-NGDEEP_conf_A" # The directory in which NIRISS extractions are stored
-info_dict = "glass_niriss_bcgs/PSF_matched_photometry.yaml" # The file containing all the info on photometric data
-atlas_dir = "" # [optional] The directory containing the bagpipes model atlases
+# -----------------------------------------------------------------------------
+# Cross-stage input/output paths (resolved via wfss_tools.config.resolve_paths)
+# -----------------------------------------------------------------------------
+[paths]
+root_dir = "."                  # Base directory used to resolve all relative paths below
+out_dir = "."                   # Output root relative to root_dir
+extractions_dir = "."           # Directory relative to root_dir searched for raw *beams.fits files
+info_dict = ""                  # Path (relative to root_dir or absolute) to photometry YAML mapping band -> {sci, var}
+binned_data_dir = ""            # Custom Stage 1 output directory relative to root_dir ("" -> <out_dir>/binned_data)
+multiregion_dir = ""            # Custom Stage 3 output directory relative to root_dir ("" -> <out_dir>/multiregion)
+temp_dir = ""                   # Directory relative to root_dir for dense-matrix memmap scratch files ("" -> cwd)
 
-[SED]
-bin_scheme = "colour" # The binning scheme to use
-target_sn = 10 # The target S/N for binning
-sn_filter = "jwst-nircam-f150w" # The filter to use for estimating the S/N
-bin_diameter = 3 # [optional] The minimum bin diameter, if the scheme supports it
-bin_kwargs = { } # [optional] Any additional keyword arguments
+# -----------------------------------------------------------------------------
+# Global compute budget (wfss_tools.config)
+# -----------------------------------------------------------------------------
+[resources]
+n_cores = -1                    # Global CPU budget inherited by stages (-1 = process CPU affinity count; >= 1 = fixed)
+max_workers = 0                 # Maximum galaxy worker processes in BatchMultiRegionManager (0 = automatic per stage)
 
-z_range = 0.0025 # The range of redshift to consider for the SED fit
-sfh_type = "continuity" # [optional] The star-formation history to use
-min_age_bin = 20 # [optional] The minimum age bin to use for continuity-based SFHs
-num_age_bins = 5 # [optional] The number of age bins to use for continuity-based SFHs
-n_samples = 1e6 # The number of samples to use when generating the model atlas
-n_cores_atlas = 16 # The number of cores to use when generating the model atlas
-n_cores_fit = 4 # The number of cores to use when performing the SED fit
-remake_atlas = false # Whether the model atlas should be remade
-overwrite_fit = false # Whether the SED fit should be overwritten
+# -----------------------------------------------------------------------------
+# Stage 1: Direct-image alignment and spatial binning (wfss_tools.imaging)
+# -----------------------------------------------------------------------------
+[imaging]
+reproject_method = "exact"      # Direct-image reprojection kernel ("exact" or "subpixel")
+subpixel_sampling = 5           # Subpixel oversampling factor per side when reproject_method = "subpixel"
+bin_scheme = "colour"           # Spatial binning scheme ("colour", "hexbin", or "powerbin")
+target_sn = 10                  # Target broadband S/N per spatial bin
+sn_filter = ""                  # Filter key in info_dict used for S/N estimation (required by BeamAligner)
+bin_diameter = 3                # Minimum pixel bin diameter for "hexbin" / "powerbin" schemes
+bin_kwargs = { }                # Extra keyword arguments forwarded to bin_and_save / binning functions
+bounding_cutout_kwargs = { }    # Extra keyword arguments forwarded to get_bounding_cutout_slice
+overwrite_beams = false         # Regenerate and overwrite aligned/stacked *beams.fits if present
+overwrite_images = false        # Regenerate and overwrite reprojected direct-image cutouts if present
+overwrite_bins = false          # Regenerate and overwrite binned photometry FITS (*_data.fits) if present
+# n_cores = 1                   # Stage 1 CPU core budget override (default: inherits resources.n_cores)
+# n_workers = 4                 # Optional Stage 1 BatchMultiRegionManager worker cap (default: automatic)
 
-[grism]
-field_name = "glass-a2744" # The name of the field
-multibeam_kwargs = { } # [optional] Any additional keyword arguments
-out_dir = "" # [optional] The name of the subdirectory to save the output files
+# -----------------------------------------------------------------------------
+# Observational data backend (wfss_tools.backends)
+# -----------------------------------------------------------------------------
+[backend]
+type = "grizli_multibeam"       # Registered SpectralDataModel backend identifier
 
-n_region_samples = 5 # The number of posterior samples per region
-veldisp = 250 # The assumed velocity dispersion when generating template spectra
-oversamp_factor = 1 # The factor by which the segmentation map will be oversampled
-n_iters = 100 # The number of multi-region fitting iterations to perform
-cpu_count = 16 # The number of cpu cores to use for the multi-region fit
-nnls_iters = [1e3, 1e5] # The number of NNLS iterations to perform for each set of templates
-nnls_tol = [1e-6, 1e-10] # The NNLS tolerance, if supported
-nnls_method = "adelie" # The NNLS method to use
-save_lines = true # Save a *lines.fits file (similar to grizli *full.fits)
-save_stacks = true # Save a *stack.fits file
-overwrite = false # Whether the output should be overwritten
-n_shifted = 5 # The number of additional regions to sample from
+[backend.grizli_multibeam]      # Options owned by GrizliBackendConfig (wfss_tools.backends.grizli)
+use_stacks = true               # Stack beams by filter/grism/PA in Stage 1; false keeps individual exposures
+bad_pa_threshold = 1.6          # Chi-squared threshold for rejecting outlier PAs; set false to disable PA rejection
+multibeam_kwargs = { }          # Extra keyword overrides passed to grizli.multifit.MultiBeam
+stack_beam_kwargs = { }         # Extra keyword overrides passed to gen_stacked_beams (e.g. cluster_beams = true)
+pline = { }                     # Drizzle parameters for 2D line maps (empty -> backend DEFAULT_PLINE)
+
+# -----------------------------------------------------------------------------
+# Stage 2: 2D spatially-resolved SED fitting (wfss_tools.sed)
+# -----------------------------------------------------------------------------
+[sed]
+method = "bagpipes"             # Registered SEDFitter2D ("bagpipes", "grizli_empirical" ["none"/"empirical"/"grizli"], or custom)
+z_range = 0.005                 # Half-width of redshift prior window around obj_z (0.0 fixes redshift)
+overwrite_fit = false           # Re-run Stage 2 fitting and overwrite existing posterior files/catalogue
+# seed = 2744                   # Stage 2 PRNG seed override (default: inherits workflow.seed)
+# n_cores = 8                   # Stage 2 CPU core budget override (default: inherits resources.n_cores)
+# n_workers = 2                 # Optional Stage 2 BatchMultiRegionManager worker cap (default: automatic)
+
+[sed.bagpipes]                  # Options owned by BagpipesConfig (wfss_tools.sed.bagpipes)
+sfh_type = "continuity"         # Star-formation history parameterisation for generate_fit_params
+min_age_bin = 10                # Minimum age bin width in Myr for continuity SFH
+num_age_bins = 7                # Number of age bins for continuity SFH
+fit_params_kwargs = { }         # Extra keyword overrides forwarded to generate_fit_params
+n_atlas_samples = 50_000        # Number of models drawn when building the bagpipes SED atlas
+n_posterior = 500               # Number of posterior samples drawn per spatial bin during atlas fitting
+remake_atlas = false            # Regenerate and overwrite an existing matching SED atlas HDF5
+atlas_dir = ""                  # Shared directory relative to paths.root_dir for SED atlases ("" -> <out_dir>/sed_fitting/pipes/atlases)
+# n_cores_atlas = 8             # Worker processes for Stage 2a SED atlas generation (default: inherits sed.n_cores)
+# n_cores_fit = 4               # Worker processes for Stage 2b per-bin SED catalogue fitting (default: inherits sed.n_cores)
+
+# Optional full Bagpipes fit_instructions override. When set, bypasses generate_fit_params
+# (ignoring sfh_type, min_age_bin, num_age_bins, and fit_params_kwargs).
+# [sed.bagpipes.fit_instructions]
+# redshift = [1.3435, 1.3485]
+# dust = { type = "Calzetti", Av = [0.0, 4.0] }
+
+# Additional SED fitters (e.g. a future `cigale` plugin) keep their own isolated
+# subtable alongside `[sed.bagpipes]` without colliding or breaking validation:
+# [sed.cigale]
+# sed_modules = ["sfhdelayed", "bc03", "nebular", "dustatt_modified_starburst", "redshifting"]
+# analysis_method = "pdf_analysis"
+
+# -----------------------------------------------------------------------------
+# Spectral template sampling bridge (wfss_tools.samplers)
+# -----------------------------------------------------------------------------
+[sampler]
+veldisp = 50.0                  # Assumed nebular/stellar velocity dispersion (km/s) for template spectra
+cache_all_spectra = false       # Pre-generate all unique posterior spectra upfront (true) vs lazily on demand (false)
+# spec_wavs = [10000.0, 10022.5, 10045.0]  # Explicit observed-frame wavelength grid in Angstroms (default: backend default)
+
+# [sampler.bagpipes]            # Options owned by BagpipesSamplerConfig (wfss_tools.samplers.bagpipes)
+# r_curve = false               # Leave unset to keep "R_curve", false strips it, or supply [[wave, R], ...] 2D table
+
+# [sampler.grizli]              # Options owned by GrizliSamplerConfig (wfss_tools.samplers.grizli)
+# apply_igm = true              # Apply IGM attenuation when using GrizliTemplateSampler
+
+# -----------------------------------------------------------------------------
+# Stage 3: Forward-modelled multi-region spectral fitting (wfss_tools.fitting)
+# -----------------------------------------------------------------------------
+[fitting]
+fit_background = true           # Include additive per-beam constant background nuisance rows
+poly_order = 0                  # Continuum nuisance polynomial order (0 = constant offset)
+n_region_samples = 3            # Posterior template draws sampled per spatial region per iteration
+n_iters = 10                    # Number of Monte Carlo iterations (+1 refit stage when nnls.iters/tol has 2 elements)
+n_shifted = 2                   # Number of cross-region offset indices sampled per region to reduce template mismatch
+n_shifted_samples = 1           # Templates drawn per shifted region (total per region = n_region_samples + n_shifted * n_shifted_samples)
+memmap = false                  # Back fallback dense design matrix with numpy.memmap on disk (unused by sparse CSC backends)
+overwrite = false               # Overwrite existing *.ecsv iteration table and refit from scratch (false resumes/reuses)
+checkpoint_interval = 1         # Write iteration progress table to disk every N iterations
+save_stacks = true              # Export 2D science/model/continuum/nebular stacked FITS (*_stacked.fits)
+save_lines = true               # Export drizzled 2D emission-line FITS (*.line.fits) and diagnostic PNG (*.line.png)
+# seed = 2744                   # Stage 3 PRNG seed override (default: inherits workflow.seed)
+# n_cores = 8                   # Stage 3 CPU core budget override (default: inherits resources.n_cores)
+# n_workers = 8                 # Optional Stage 3 BatchMultiRegionManager worker cap (default: automatic)
+
+[fitting.nnls]
+method = "adelie"               # Non-negative least-squares solver ("adelie" or "scipy")
+iters = 100                     # Max NNLS iterations: scalar int or [coarse, final_refit] two-stage list
+tol = 1e-4                      # NNLS convergence tolerance: scalar float or [coarse, final_refit] two-stage list
+gram_polish = true              # Polish final sparse BVLS solution via active-set Gram-matrix coordinate descent
+# threads = 8                   # OpenMP threads for adelie (default: min(effective threads per worker, 8))
+
+# Optional custom emission-line list for line maps (default: wfss_tools.samplers.lines.CLOUDY_LINE_MAP).
+# Each entry requires "wave" (rest-frame vacuum Angstroms) and at least one of "name", "grizli", or "cloudy".
+# [[fitting.use_lines]]
+# name = "Ha"
+# cloudy = ["H  1  6562.80A", "N  2  6583.45A", "N  2  6548.05A"]
+# grizli = "Ha"
+# wave = 6564.697

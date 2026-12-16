@@ -71,6 +71,11 @@ instance/
 
 # Sphinx documentation
 docs/_build/
+docs/api/
+docs/reference/api/
+
+# Notebook example scratch outputs
+examples/notebooks/_work_03070/
 
 # PyBuilder
 .pybuilder/
@@ -160,4 +165,4 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-examples/utils.py
+local_dev/
