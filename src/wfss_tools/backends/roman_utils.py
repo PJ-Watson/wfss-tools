@@ -914,9 +914,9 @@ class RomanOpticalModel:
 
         Returns
         -------
-        trace_x : ndarray of float, shape (*pos_shape, n_wavs)
+        trace_x : ndarray of float, shape ``(*pos_shape, n_wavs)``
             Dispersed detector X coordinates in 0-based SCA pixels.
-        trace_y : ndarray of float, shape (*pos_shape, n_wavs)
+        trace_y : ndarray of float, shape ``(*pos_shape, n_wavs)``
             Dispersed detector Y coordinates in 0-based SCA pixels.
         """
         source_sca = _normalise_sca(sca)
@@ -1048,9 +1048,9 @@ class RomanOpticalModel:
 
         Returns
         -------
-        trace_x : ndarray of float, shape (*pos_shape, n_wavs)
+        trace_x : ndarray of float, shape ``(*pos_shape, n_wavs)``
             Dispersed detector X coordinates in 0-based SCA pixels.
-        trace_y : ndarray of float, shape (*pos_shape, n_wavs)
+        trace_y : ndarray of float, shape ``(*pos_shape, n_wavs)``
             Dispersed detector Y coordinates in 0-based SCA pixels.
         """
         fx, fy = pointing.sky_to_field(ra, dec)
