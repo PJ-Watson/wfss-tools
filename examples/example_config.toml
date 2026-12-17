@@ -68,6 +68,21 @@ multibeam_kwargs = { }          # Extra keyword overrides passed to grizli.multi
 stack_beam_kwargs = { }         # Extra keyword overrides passed to gen_stacked_beams (e.g. cluster_beams = true)
 pline = { }                     # Drizzle parameters for 2D line maps (empty -> backend DEFAULT_PLINE)
 
+# Optional Roman WFI backend configuration (used when backend.type = "roman_wfi"):
+# [backend.roman_wfi]           # Options owned by RomanWFIBackendConfig (wfss_tools.backends.roman)
+# optmodel_path = ""            # Path to GDPS or CRDS optical model YAML
+# absflux_path = ""             # Optional path to ABSFLUX ASDF sensitivity reference
+# absflux_convention = "auto"   # "auto", "crds", or "gdps"
+# dispersion_engine = "gdps"    # "gdps" (pure-NumPy/Numba) or "roman_disperser" (JAX)
+# orders = ["1"]                # Spectral orders included in forward model
+# fcontam = 0.2                 # Contamination down-weighting factor
+# bad_bits = 4294967295         # DQ bitmask rejected from active pixels (0xFFFFFFFF)
+# background_pedestal = 0.0     # Additive NNLS background pedestal
+# oversample = 4                # Spatial oversampling factor for roman_disperser
+# impulse_tol = 1e-6            # Sparse CSR operator pruning threshold
+# roman_disperser_data_dir = "" # Optional hydrated roman_disperser reference directory
+# line_map_kwargs = { }         # Emission-line map options (pixscale, size_arcsec, min_coverage_frac)
+
 # -----------------------------------------------------------------------------
 # Stage 2: 2D spatially-resolved SED fitting (wfss_tools.sed)
 # -----------------------------------------------------------------------------

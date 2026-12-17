@@ -23,3 +23,15 @@ Grizli Beam Helpers (``wfss_tools.backends.grizli_utils``)
 
 .. automodapi:: wfss_tools.backends.grizli_utils
    :inherited-members:
+
+Roman WFI Backend (``wfss_tools.backends.roman``)
+=================================================
+
+.. automodapi:: wfss_tools.backends.roman
+   :inherited-members:
+
+Roman WFI Helpers (``wfss_tools.backends.roman_utils``)
+=======================================================
+
+.. automodapi:: wfss_tools.backends.roman_utils
+   :inherited-members:

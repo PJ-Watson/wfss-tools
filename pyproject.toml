@@ -54,7 +54,10 @@ grizli = [
 psf = [
     "stpsf",
 ]
-all = ["wfss-tools[adaptive-binning, bagpipes, grizli, psf]"]
+roman = [
+    "asdf>=3.0",
+]
+all = ["wfss-tools[adaptive-binning, bagpipes, grizli, psf, roman]"]
 
 [project.urls]
 "Homepage" = "https://github.com/PJ-Watson/wfss-tools"
