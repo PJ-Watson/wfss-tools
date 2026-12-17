@@ -49,6 +49,32 @@ When the ``[grizli]`` extra is installed:
   ``MultiBeam`` :func:`~wfss_tools.backends.grizli_utils.gen_psf` wrapper).
 
 
+Roman WFI Backend
+=================
+
+For Nancy Grace Roman Space Telescope Wide Field Instrument (WFI) slitless
+spectroscopy (G150 grism and P127 prism):
+
+- :mod:`wfss_tools.backends.roman` provides
+  :class:`~wfss_tools.backends.roman.RomanWFIBeamBackend` (registered as
+  ``"roman_wfi"`` on the base class) and
+  :class:`~wfss_tools.backends.roman.RomanWFIBackendConfig` (for
+  ``[backend.roman_wfi]``). It operates on raw, detector-native rectangular
+  SCA cutouts and supports both a self-contained NumPy/Numba GDPS dispersion
+  engine (``dispersion_engine="gdps"``) and an optional ``roman_disperser``
+  JAX adapter (``dispersion_engine="roman_disperser"``), alongside
+  Jacobian-projected 2D emission-line maps.
+- :mod:`wfss_tools.backends.roman_utils` provides
+  :class:`~wfss_tools.backends.roman_utils.RomanPointing`,
+  :class:`~wfss_tools.backends.roman_utils.RomanOpticalModel`,
+  :class:`~wfss_tools.backends.roman_utils.RomanSensitivity`,
+  :class:`~wfss_tools.backends.roman_utils.RomanRawCutout`, L2 ASDF cutout
+  extraction (:func:`~wfss_tools.backends.roman_utils.extract_cutout_from_l2`),
+  ``roman-wfi-grizli`` FITS ingestion
+  (:func:`~wfss_tools.backends.roman_utils.cutouts_from_roman_wfi_grizli`),
+  and HDF5 archive helpers.
+
+
 Reference/API
 =============
 
