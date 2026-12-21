@@ -39,6 +39,7 @@ class TemplateSampler:
     _builtin_samplers: dict[str, tuple[str, str | None]] = {
         "bagpipes": ("wfss_tools.samplers.bagpipes", "bagpipes"),
         "grizli": ("wfss_tools.samplers.grizli", "grizli"),
+        "agn": ("wfss_tools.samplers.agn", None),
     }
 
     def __init__(self, n_regions: int, seed: int = 2744, **kwargs):
@@ -162,6 +163,36 @@ class TemplateSampler:
             "`self.process_pool` cannot be set directly. Initialise this "
             "attribute using `self.initialise_process_pool(cpu_count)` instead."
         )
+
+    def n_templates_per_region(
+        self,
+        n_samples: int,
+        n_shifted: int = 0,
+        n_shifted_samples: int = 0,
+    ) -> int:
+        """
+        Return the total number of templates produced per spatial region.
+
+        Subclasses and composite wrappers (such as `AGNTemplateSampler`)
+        may override this method when appending extra templates onto each
+        region's draw.
+
+        Parameters
+        ----------
+        n_samples : int
+            Number of primary model seeds drawn per region.
+        n_shifted : int, optional
+            Number of cross-region offset indices sampled per region, by
+            default ``0``.
+        n_shifted_samples : int, optional
+            Number of templates drawn per shifted region, by default ``0``.
+
+        Returns
+        -------
+        int
+            Total number of template slots per spatial region.
+        """
+        return int(n_samples) + int(n_shifted) * int(n_shifted_samples)
 
     def gen_model_seeds_from_iter(
         self, iter_seed: int, n_samples: int, n_extra_regions: int = 0, **kwargs

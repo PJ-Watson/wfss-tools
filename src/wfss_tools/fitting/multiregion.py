@@ -416,6 +416,15 @@ class MultiRegionFit:
 
     @property
     def _n_spec_per_region(self) -> int:
+        sampler = getattr(self, "template_sampler", None)
+        # Some samplers can override the requested number of templates per
+        # region (e.g. AGN, unconstrained emission line fits)
+        if sampler is not None and hasattr(sampler, "n_templates_per_region"):
+            return int(
+                sampler.n_templates_per_region(
+                    self.n_samples, self.n_shifted, self.n_shifted_samples
+                )
+            )
         return int(self.n_samples + (self.n_shifted * self.n_shifted_samples))
 
     @property
@@ -983,6 +992,18 @@ class MultiRegionFit:
                 output_table = Table.read(self.output_table_path, format="ascii.ecsv")
             except Exception:
                 output_table = None
+
+        # Guard against resuming from a fit with a different number of columns
+        # (i.e. namespace collision). If this happens, just reset the table
+        if output_table is not None and len(self.regions_phot_cat) > 0:
+            first_bin_col = f"bin_{self.regions_phot_cat['bin_id'][0]}"
+            if first_bin_col not in output_table.colnames:
+                output_table = None
+            else:
+                bin_arr = np.asarray(output_table[first_bin_col])
+                col_width = 1 if bin_arr.ndim == 1 else int(bin_arr.shape[-1])
+                if col_width != self._n_spec_per_region:
+                    output_table = None
 
         if output_table is None:
             output_table = Table(

@@ -24,6 +24,12 @@ Grizli Sampler (``wfss_tools.samplers.grizli``)
 .. automodapi:: wfss_tools.samplers.grizli
    :inherited-members:
 
+AGN Composite Sampler (``wfss_tools.samplers.agn``)
+===================================================
+
+.. automodapi:: wfss_tools.samplers.agn
+   :inherited-members:
+
 Emission-Line Tables (``wfss_tools.samplers.lines``)
 ====================================================
 

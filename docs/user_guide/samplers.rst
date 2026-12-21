@@ -41,6 +41,16 @@ Specific Samplers and Line Tables
   ``grizli`` template fitting keyed by ``posterior_ids`` (requiring the
   ``[grizli]`` optional extra to be installed when running from raw inputs, and
   supporting standalone HDF5 reconstruction).
+- :mod:`wfss_tools.samplers.agn`: Defines the backend-agnostic composite
+  wrapper :class:`~wfss_tools.samplers.agn.AGNTemplateSampler`, its
+  configuration schema :class:`~wfss_tools.samplers.agn.AGNSamplerConfig`
+  (for ``[sampler.agn]``), and a function for selecting nuclear regions
+  :func:`~wfss_tools.samplers.agn.select_nuclear_regions`. The class wraps any
+  :class:`~wfss_tools.samplers.base.TemplateSampler` (such as
+  :class:`~wfss_tools.samplers.bagpipes.BagpipesTemplateSampler`,
+  :class:`~wfss_tools.samplers.grizli.GrizliTemplateSampler`, or custom SED
+  samplers) and appends deterministic power-law continuum and
+  multi-width broad-line Gaussian templates on selected nuclear spatial bins.
 - :mod:`wfss_tools.samplers.lines`: Defines ``CLOUDY_LINE_MAP``, mapping
   emission-line names to ``grizli``, Cloudy, and rest-frame vacuum wavelengths.
   This is intended for use with JWST/NIRISS, as several lines are grouped
