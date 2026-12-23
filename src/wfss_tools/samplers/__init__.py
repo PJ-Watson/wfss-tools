@@ -13,13 +13,29 @@ from wfss_tools.samplers.agn import (
     select_nuclear_regions,
 )
 from wfss_tools.samplers.base import TemplateSampler
-from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
+from wfss_tools.samplers.lines import (
+    CANONICAL_ATOMIC_LINES,
+    CANONICAL_BLENDS,
+    CANONICAL_LINES,
+    CLOUDY_LINE_MAP,
+    DEFAULT_USE_LINES,
+    LineSpec,
+    parse_line_request,
+    resolve_line,
+)
 
 __all__ = [
     "AGN_BROAD_LINE_WAVES",
     "AGNSamplerConfig",
     "AGNTemplateSampler",
+    "CANONICAL_ATOMIC_LINES",
+    "CANONICAL_BLENDS",
+    "CANONICAL_LINES",
     "CLOUDY_LINE_MAP",
+    "DEFAULT_USE_LINES",
+    "LineSpec",
     "TemplateSampler",
+    "parse_line_request",
+    "resolve_line",
     "select_nuclear_regions",
 ]
