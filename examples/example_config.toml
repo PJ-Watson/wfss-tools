@@ -156,10 +156,6 @@ tol = 1e-4                      # NNLS convergence tolerance: scalar float or [c
 gram_polish = true              # Polish final sparse BVLS solution via active-set Gram-matrix coordinate descent
 # threads = 8                   # OpenMP threads for adelie (default: min(effective threads per worker, 8))
 
-# Optional custom emission-line list for line maps (default: wfss_tools.samplers.lines.CLOUDY_LINE_MAP).
-# Each entry requires "wave" (rest-frame vacuum Angstroms) and at least one of "name", "grizli", or "cloudy".
-# [[fitting.use_lines]]
-# name = "Ha"
-# cloudy = ["H  1  6562.80A", "N  2  6583.45A", "N  2  6548.05A"]
-# grizli = "Ha"
-# wave = 6564.697
+# Optional custom emission-line list for line maps (default: wfss_tools.samplers.lines.DEFAULT_USE_LINES).
+# Accepts canonical wfss-tools line names (including "+" blends and "_broad" suffixes).
+# use_lines = ["Ha+NII", "Ha_broad", "OIII-5007", "OIII-4959", "Hb", "PaB"]
