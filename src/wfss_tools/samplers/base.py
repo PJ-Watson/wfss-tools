@@ -33,7 +33,6 @@ class TemplateSampler:
     """
 
     sampler_type: str = "base"
-    line_name_key: str = "name"
     config_cls: type[ConfigSection] = ConfigSection
     _registry: dict[str, type["TemplateSampler"]] = {}
     _builtin_samplers: dict[str, tuple[str, str | None]] = {
