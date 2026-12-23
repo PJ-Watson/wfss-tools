@@ -443,7 +443,8 @@ def _numpy_json_default(obj: Any) -> Any:
     Raises
     ------
     TypeError
-        If ``obj`` is not a supported NumPy or `~pathlib.Path` type.
+        If ``obj`` is not a supported NumPy, date/datetime, or
+        `~pathlib.Path` type.
     """
     if isinstance(obj, np.ndarray):
         return {"__ndarray__": obj.tolist(), "dtype": str(obj.dtype)}
@@ -451,6 +452,8 @@ def _numpy_json_default(obj: Any) -> Any:
         return obj.item()
     if isinstance(obj, Path):
         return str(obj)
+    if isinstance(obj, datetime.date):
+        return obj.isoformat()
     raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
 
