@@ -132,6 +132,19 @@ cache_all_spectra = false       # Pre-generate all unique posterior spectra upfr
 # [sampler.grizli]              # Options owned by GrizliSamplerConfig (wfss_tools.samplers.grizli)
 # apply_igm = true              # Apply IGM attenuation when using GrizliTemplateSampler
 
+# [sampler.agn]                 # Options owned by AGNSamplerConfig (wfss_tools.samplers.agn)
+# enabled = false               # Wrap the Stage 3 TemplateSampler with nuclear AGN templates
+# nuclear_radius_arcsec = 0.25  # Aperture radius around (ra, dec) selecting nuclear SEG_MAP bins
+# region_ids = [1]              # Optional explicit SEG_MAP bin IDs overriding nuclear_radius_arcsec
+# broad_lines = ["Ha", "Hb"]    # Rest-frame broad lines (AGN_BROAD_LINE_WAVES keys or {name, wave})
+# broad_sigmas_kms = [500.0, ]  # Broad-line Gaussian sigma ladder (km/s)
+# powerlaw_slopes = [-2.0, ]    # Power-law continuum slopes beta (f_lam ~ lam^beta)
+# broken_powerlaw_pairs = []    # Optional [[alpha_lam, beta_lam], ...] broken power-law pairs
+# break_wave_rest = 5000.0      # Rest-frame break wavelength (Angstroms) for broken_powerlaw_pairs
+# apply_lyman_cutoff = true     # Zero AGN continuum shortward of rest-frame 911.75 Angstroms
+# include_in_emline = false     # Exclude broad AGN lines from narrow 2D line maps by default
+# include_in_all_nebular = true # Include broad AGN lines in total nebular stacks (emline=None)
+
 # -----------------------------------------------------------------------------
 # Stage 3: Forward-modelled multi-region spectral fitting (wfss_tools.fitting)
 # -----------------------------------------------------------------------------
@@ -158,10 +171,6 @@ tol = 1e-4                      # NNLS convergence tolerance: scalar float or [c
 gram_polish = true              # Polish final sparse BVLS solution via active-set Gram-matrix coordinate descent
 # threads = 8                   # OpenMP threads for adelie (default: min(effective threads per worker, 8))
 
-# Optional custom emission-line list for line maps (default: wfss_tools.samplers.lines.CLOUDY_LINE_MAP).
-# Each entry requires "wave" (rest-frame vacuum Angstroms) and at least one of "name", "grizli", or "cloudy".
-# [[fitting.use_lines]]
-# name = "Ha"
-# cloudy = ["H  1  6562.80A", "N  2  6583.45A", "N  2  6548.05A"]
-# grizli = "Ha"
-# wave = 6564.697
+# Optional custom emission-line list for line maps (default: wfss_tools.samplers.lines.DEFAULT_USE_LINES).
+# Accepts canonical wfss-tools line names (including "+" blends and "_broad" suffixes).
+# use_lines = ["Ha+NII", "Ha_broad", "OIII-5007", "OIII-4959", "Hb", "PaB"]

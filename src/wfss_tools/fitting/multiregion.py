@@ -23,7 +23,7 @@ from wfss_tools.backends.base import LineModelData, SpectralDataModel
 from wfss_tools.config import WFSSConfig, load_config, resolve_n_cores, resolve_paths
 from wfss_tools.fitting.nnls import _solve_nnls
 from wfss_tools.samplers.base import TemplateSampler
-from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
+from wfss_tools.samplers.lines import DEFAULT_USE_LINES, resolve_line
 from wfss_tools.sed.base import SEDFitResult
 from wfss_tools.utils import (
     LINE_UP,
@@ -274,7 +274,9 @@ class MultiRegionFit:
             "nnls_threads": nnls_cfg.threads,
             "overwrite": fit_cfg.overwrite,
             "use_lines": (
-                fit_cfg.use_lines if fit_cfg.use_lines is not None else CLOUDY_LINE_MAP
+                fit_cfg.use_lines
+                if fit_cfg.use_lines is not None
+                else DEFAULT_USE_LINES
             ),
             "save_lines": fit_cfg.save_lines,
             "save_stacks": fit_cfg.save_stacks,
@@ -416,6 +418,15 @@ class MultiRegionFit:
 
     @property
     def _n_spec_per_region(self) -> int:
+        sampler = getattr(self, "template_sampler", None)
+        # Some samplers can override the requested number of templates per
+        # region (e.g. AGN, unconstrained emission line fits)
+        if sampler is not None and hasattr(sampler, "n_templates_per_region"):
+            return int(
+                sampler.n_templates_per_region(
+                    self.n_samples, self.n_shifted, self.n_shifted_samples
+                )
+            )
         return int(self.n_samples + (self.n_shifted * self.n_shifted_samples))
 
     @property
@@ -733,7 +744,7 @@ class MultiRegionFit:
         cpu_count: int = -1,
         nnls_threads: int | None = None,
         overwrite: bool = False,
-        use_lines: ArrayLike = CLOUDY_LINE_MAP,
+        use_lines: ArrayLike = DEFAULT_USE_LINES,
         save_lines: bool = True,
         save_stacks: bool = True,
         pline: dict[str, Any] | None = None,
@@ -805,11 +816,10 @@ class MultiRegionFit:
         overwrite : bool, optional
             If ``True``, overwrite any existing fit. By default ``False``,
             which resumes from or loads an existing iteration table.
-        use_lines : array_like of dict, optional
-            A sequence of emission-line dictionaries for which 2D maps will
-            be generated based on the multi-region fit. Each item should
-            contain ``"cloudy"``, ``"grizli"``, and ``"wave"`` keys.
-            Defaults to ``CLOUDY_LINE_MAP``.
+        use_lines : array_like of str or LineSpec, optional
+            A sequence of canonical emission-line identifiers (e.g.
+            ``"Ha+NII"``, ``"OIII-5007"``, ``"Ha_broad"``) or `LineSpec`
+            objects. Defaults to ``DEFAULT_USE_LINES``.
         save_lines : bool, optional
             Save the drizzled emission line maps, matching the `grizli`
             output format. By default ``True``.
@@ -983,6 +993,18 @@ class MultiRegionFit:
                 output_table = Table.read(self.output_table_path, format="ascii.ecsv")
             except Exception:
                 output_table = None
+
+        # Guard against resuming from a fit with a different number of columns
+        # (i.e. namespace collision). If this happens, just reset the table
+        if output_table is not None and len(self.regions_phot_cat) > 0:
+            first_bin_col = f"bin_{self.regions_phot_cat['bin_id'][0]}"
+            if first_bin_col not in output_table.colnames:
+                output_table = None
+            else:
+                bin_arr = np.asarray(output_table[first_bin_col])
+                col_width = 1 if bin_arr.ndim == 1 else int(bin_arr.shape[-1])
+                if col_width != self._n_spec_per_region:
+                    output_table = None
 
         if output_table is None:
             output_table = Table(
@@ -1688,7 +1710,7 @@ class MultiRegionFit:
 
     def gen_line_maps(
         self,
-        use_lines: ArrayLike = CLOUDY_LINE_MAP,
+        use_lines: ArrayLike = DEFAULT_USE_LINES,
         pline: dict[str, Any] | None = None,
         out_dir: PathLike | None = None,
         save_png: bool = True,
@@ -1702,10 +1724,10 @@ class MultiRegionFit:
 
         Parameters
         ----------
-        use_lines : array_like of dict, optional
-            A sequence of emission-line dictionaries containing
-            ``"cloudy"``, ``"grizli"``, and ``"wave"`` keys. Defaults to
-            ``CLOUDY_LINE_MAP``.
+        use_lines : array_like of str or LineSpec, optional
+            A sequence of canonical emission-line identifiers (e.g.
+            ``"Ha+NII"``, ``"OIII-5007"``, ``"Ha_broad"``) or `LineSpec`
+            objects. Defaults to ``DEFAULT_USE_LINES``.
         pline : dict, optional
             Backend-specific parameters passed to the backend (e.g.
             ``{"pixscale": 0.03, "pixfrac": 0.8, "kernel": "lanczos3"}``).
@@ -1765,26 +1787,21 @@ class MultiRegionFit:
                 self.n_regions, self._n_spec_per_region
             )
 
-            line_key = getattr(self.template_sampler, "line_name_key", "cloudy")
             evaluated_lines: list[LineModelData] = []
-            for l_v in tqdm(
+            for raw_line in tqdm(
                 use_lines,
                 desc="Generating emission line maps",
                 total=len(use_lines),
                 disable=tqdm_disabled(disable_tqdm),
             ):
+                line_spec = resolve_line(raw_line)
                 if not self.data_model.covers_wavelength(
-                    l_v["wave"] * (1.0 + self.obj_z)
+                    line_spec.wave * (1.0 + self.obj_z)
                 ):
                     continue
 
-                # Run through all the possible names (so far)
-                emline_arg = l_v.get(
-                    line_key,
-                    l_v.get("cloudy", l_v.get("name", l_v.get("grizli"))),
-                )
                 self.template_sampler.gen_emline_spectra(
-                    emline=emline_arg, cpu_count=eff_cpu_count
+                    emline=line_spec.name, cpu_count=eff_cpu_count
                 )
                 emline_spectra = np.asarray(
                     self.template_sampler.model_emline_spectra, dtype=float_dtype
@@ -1825,8 +1842,8 @@ class MultiRegionFit:
 
                 evaluated_lines.append(
                     LineModelData(
-                        name=str(l_v.get("name", l_v.get("grizli"))),
-                        rest_wave=float(l_v["wave"]),
+                        name=line_spec.name,
+                        rest_wave=float(line_spec.wave),
                         cont_model=masked_contf,
                         neb_model=masked_nebularf,
                         line_sn=line_sn,

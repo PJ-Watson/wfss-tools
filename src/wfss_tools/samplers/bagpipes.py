@@ -28,6 +28,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores, validate_number
 from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.samplers.lines import LineSpec, resolve_line
 from wfss_tools.utils import (
     configure_worker_environment,
     dumps_numpy_json,
@@ -37,6 +38,67 @@ from wfss_tools.utils import (
 )
 
 __all__ = ["BagpipesSamplerConfig", "BagpipesTemplateSampler", "init_bagpipes_spec_gen"]
+
+# Translation table from canonical ``wfss-tools`` atomic line IDs to
+# Cloudy/``bagpipes`` line labels (``bagpipes.config.line_names``).
+_CANONICAL_TO_CLOUDY: dict[str, tuple[str, ...]] = {
+    "Lya": ("H  1  1215.67A",),
+    "HeII-1640": ("He 2  1640.41A",),
+    "OIII-1661": ("O  3  1660.81A",),
+    "OIII-1666": ("O  3  1666.15A",),
+    "CIII-1907": ("C  3  1906.68A",),
+    "CIII-1909": ("C  3  1908.73A",),
+    "MgII-2796": ("Mg 2  2795.53A",),
+    "MgII-2803": ("Mg 2  2802.71A",),
+    "OII-3726": ("O  2  3726.03A",),
+    "OII-3729": ("O  2  3728.81A",),
+    "H10": ("H  1  3797.90A",),
+    "H9": ("H  1  3835.38A",),
+    "NeIII-3869": ("Ne 3  3868.76A",),
+    "HeI-3889": ("He 1  3888.64A",),
+    "H8": ("H  1  3889.05A",),
+    "NeIII-3967": ("Ne 3  3967.47A",),
+    "H7": ("H  1  3970.07A",),
+    "Hd": ("H  1  4101.73A",),
+    "Hg": ("H  1  4340.46A",),
+    "OIII-4363": ("O  3  4363.21A",),
+    "HeI-4471": ("Blnd  4471.50A",),
+    "HeII-4686": ("He 2  4685.68A",),
+    "Hb": ("H  1  4861.32A",),
+    "OIII-4959": ("O  3  4958.91A",),
+    "OIII-5007": ("O  3  5006.84A",),
+    "OI-5577": ("O  1  5577.34A",),
+    "HeI-5876": ("Blnd  5875.66A",),
+    "OI-6300": ("O  1  6300.30A",),
+    "SIII-6312": ("S  3  6312.06A",),
+    "OI-6364": ("O  1  6363.78A",),
+    "NII-6548": ("N  2  6548.05A",),
+    "Ha": ("H  1  6562.80A",),
+    "NII-6584": ("N  2  6583.45A",),
+    "HeI-6678": ("He 1  6678.15A",),
+    "SII-6716": ("S  2  6716.44A",),
+    "SII-6731": ("S  2  6730.82A",),
+    "HeI-7065": ("He 1  7065.22A",),
+    "ArIII-7136": ("Ar 3  7135.79A",),
+    "OII-7320": ("Blnd  7323.00A",),
+    "OII-7330": ("Blnd  7332.00A",),
+    "ArIII-7751": ("Ar 3  7751.11A",),
+    "Pa10": ("H  1  9014.91A",),
+    "SIII-9069": ("S  3  9068.62A",),
+    "Pa9": ("H  1  9229.02A",),
+    "SIII-9531": ("S  3  9530.62A",),
+    "Pa8": ("H  1  9545.97A",),
+    "PaD": ("H  1  1.00494m",),
+    "HeI-10830": ("Blnd  1.08302m",),
+    "PaG": ("H  1  1.09381m",),
+    "FeII-12570": ("Fe 2  1.25668m",),
+    "PaB": ("H  1  1.28181m",),
+    "BrF": ("H  1  1.73621m",),
+    "BrE": ("H  1  1.81741m",),
+    "PaA": ("H  1  1.87510m",),
+    "BrD": ("H  1  1.94456m",),
+    "BrG": ("H  1  2.16553m",),
+}
 
 
 def _is_seq(value: Any) -> bool:
@@ -194,7 +256,6 @@ class BagpipesTemplateSampler(TemplateSampler):
     """
 
     sampler_type: str = "bagpipes"
-    line_name_key: str = "cloudy"
     config_cls: type[ConfigSection] = BagpipesSamplerConfig
 
     def __init__(
@@ -683,9 +744,41 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         return model_spectra, model_line_fluxes
 
+    def _translate_to_cloudy_lines(
+        self, emline: str | LineSpec | ArrayLike
+    ) -> list[str]:
+        """
+        Translate line names to `self.line_names`.
+
+        Supports canonical, blended, or raw Cloudy line names as input.
+        """
+        available = {str(ln) for ln in self.line_names}
+        raw_items = (
+            [emline]
+            if isinstance(emline, (str, LineSpec))
+            else list(np.atleast_1d(emline))
+        )
+        resolved: list[str] = []
+        seen: set[str] = set()
+
+        def _add(label: str) -> None:
+            if label in available and label not in seen:
+                resolved.append(label)
+                seen.add(label)
+
+        for item in raw_items:
+            if isinstance(item, str) and item in available:
+                _add(item)
+                continue
+            spec = resolve_line(item)
+            for comp in spec.components:
+                for lbl in _CANONICAL_TO_CLOUDY.get(comp, ()):
+                    _add(lbl)
+        return resolved
+
     def gen_emline_spectra(
         self,
-        emline: str | ArrayLike | None,
+        emline: str | LineSpec | ArrayLike | None,
         cpu_count: int | None = None,
     ) -> None:
         """
@@ -698,16 +791,12 @@ class BagpipesTemplateSampler(TemplateSampler):
 
         Parameters
         ----------
-        emline : str or array_like of str, shape (n_lines,), optional
-            The names of one or more emission lines, for which a resampled
-            spectrum will be calculated on the same wavelength grid as
-            `self.model_spectra`. The names are based on the
-            `Cloudy <https://www.nublado.org/>`__ naming convention (see
-            `here
-            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html\
-#getting-observables-line-fluxes>`__
-            for more details). If ``None``, then all emission lines will
-            be modelled.
+        emline : str, LineSpec, or array_like thereof, optional
+            Canonical ``wfss-tools`` emission-line name(s) (e.g. ``"Ha"``,
+            ``"Ha+NII"``, ``"OIII-5007"``, ``"PaB"``), `LineSpec` objects,
+            or native `Cloudy <https://www.nublado.org/>`__ line labels
+            (e.g. ``"H  1  6562.80A"``). If ``None``, all emission lines
+            are modelled.
         cpu_count : int or None, optional
             Number of worker processes for wavelength resampling. ``1``
             runs strictly in-process without spawning a pool; ``None``
@@ -720,12 +809,6 @@ class BagpipesTemplateSampler(TemplateSampler):
         with limit_threadpools(eff_cpu_count):
             self._ensure_spec_gen_metadata()
 
-            if emline is None:
-                emline = self.line_names.copy()
-
-            # Ensure that emission lines will always be an array
-            emline = np.atleast_1d(emline)
-
             if not (
                 hasattr(self, "model_params")
                 and hasattr(self, "model_line_fluxes")
@@ -736,7 +819,21 @@ class BagpipesTemplateSampler(TemplateSampler):
                     "been initialised correctly."
                 )
 
-            self.emline = emline
+            if emline is None:
+                cloudy_lines = np.asarray(self.line_names.copy())
+            else:
+                cloudy_list = self._translate_to_cloudy_lines(emline)
+                if not cloudy_list:
+                    self.emline = np.empty(0, dtype=str)
+                    self.model_emline_spectra = np.zeros(
+                        (len(self.model_params), len(self.spec_wavs)),
+                        dtype=float_dtype,
+                    )
+                    return
+                # Ensure that emission lines will always be an array
+                cloudy_lines = np.asarray(cloudy_list)
+
+            self.emline = cloudy_lines
 
             params_2d = np.atleast_2d(np.asarray(self.model_params, dtype=np.float64))
             void_rows = self._as_void_rows(params_2d)
@@ -790,7 +887,7 @@ class BagpipesTemplateSampler(TemplateSampler):
             # (order must be preserved)
             sorter = np.argsort(self.line_names)
             emline_idxs = sorter[
-                np.searchsorted(self.line_names, emline, sorter=sorter)
+                np.searchsorted(self.line_names, cloudy_lines, sorter=sorter)
             ]
 
             emline_wavs_rf = self.line_wavs_rf[emline_idxs] * (
