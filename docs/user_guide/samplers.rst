@@ -41,10 +41,28 @@ Specific Samplers and Line Tables
   ``grizli`` template fitting keyed by ``posterior_ids`` (requiring the
   ``[grizli]`` optional extra to be installed when running from raw inputs, and
   supporting standalone HDF5 reconstruction).
-- :mod:`wfss_tools.samplers.lines`: Defines ``CLOUDY_LINE_MAP``, mapping
-  emission-line names to ``grizli``, Cloudy, and rest-frame vacuum wavelengths.
-  This is intended for use with JWST/NIRISS, as several lines are grouped
-  together in this table (e.g. H-alpha and [NII]).
+- :mod:`wfss_tools.samplers.agn`: Defines the backend-agnostic composite
+  wrapper :class:`~wfss_tools.samplers.agn.AGNTemplateSampler`, its
+  configuration schema :class:`~wfss_tools.samplers.agn.AGNSamplerConfig`
+  (for ``[sampler.agn]``), and a function for selecting nuclear regions
+  :func:`~wfss_tools.samplers.agn.select_nuclear_regions`. The class wraps any
+  :class:`~wfss_tools.samplers.base.TemplateSampler` (such as
+  :class:`~wfss_tools.samplers.bagpipes.BagpipesTemplateSampler`,
+  :class:`~wfss_tools.samplers.grizli.GrizliTemplateSampler`, or custom SED
+  samplers) and appends deterministic power-law continuum and
+  multi-width broad-line Gaussian templates on selected nuclear spatial bins.
+- :mod:`wfss_tools.samplers.lines`: Defines the canonical, backend-agnostic
+  ``wfss-tools`` emission-line registry
+  (:class:`~wfss_tools.samplers.lines.LineSpec`, ``CANONICAL_ATOMIC_LINES``,
+  ``CANONICAL_BLENDS``, ``CANONICAL_LINES``, ``DEFAULT_USE_LINES``) and a
+  function to resolve common aliases
+  (:func:`~wfss_tools.samplers.lines.resolve_line`). The canonical line names
+  are compact ``grizli``-style identifiers, safe for FITS headers (e.g.
+  ``"Ha"``, ``"Ha+NII"``, ``"OIII-5007"``, ``"HeI-10830"``, ``"Ha_broad"``),
+  paired with rest-frame vacuum wavelengths in Angstroms. Each
+  :class:`~wfss_tools.samplers.base.TemplateSampler` translates these canonical
+  names into its native line names internally (e.g. ``CLOUDY`` line names for
+  :class:`~wfss_tools.samplers.bagpipes.BagpipesTemplateSampler`).
 
 
 Reference/API

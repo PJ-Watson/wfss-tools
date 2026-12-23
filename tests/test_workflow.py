@@ -90,7 +90,7 @@ def test_multiregion_manager_end_to_end_and_logging(
             "n_shifted_samples": 1,
             "save_stacks": True,
             "save_lines": True,
-            "use_lines": [{"name": "Ha", "wave": 6564.697}],
+            "use_lines": ["Ha"],
             "nnls": {"method": "scipy", "iters": 50, "tol": 1e-4, "gram_polish": False},
         },
     }

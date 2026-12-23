@@ -2073,11 +2073,16 @@ class GrizliBeamBackend(SpectralDataModel):
                     "Lya",
                     "OII",
                     "Hb",
+                    "OIII",
                     "OIII-5007",
+                    "Ha+NII",
                     "Ha",
+                    "Ha_broad",
                     "SII",
-                    "SIII-9068",
+                    "SIII-9069",
                     "SIII-9531",
+                    "PaB",
+                    "PaA",
                 ],
             )
             if fig is not None:

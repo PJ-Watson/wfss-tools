@@ -13,8 +13,81 @@ from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores, validate_bool
 from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.samplers.lines import LineSpec, resolve_line
 
 __all__ = ["GrizliSamplerConfig", "GrizliTemplateSampler"]
+
+# Ordered preference table translating canonical ``wfss-tools`` atomic line
+# IDs to ``grizli.utils.get_line_wavelengths`` template names (narrow exact
+# match first, falling back to ``grizli`` doublet templates when loaded as
+# unresolved pairs).
+_CANONICAL_TO_GRIZLI: dict[str, tuple[str, ...]] = {
+    "Lya": ("Lya",),
+    "NV-1240": ("NV-1240",),
+    "NIV-1487": ("NIV-1487",),
+    "CIV-1549": ("CIV-1549",),
+    "HeII-1640": ("HeII-1640",),
+    "OIII-1661": ("OIII-1663",),
+    "OIII-1666": ("OIII-1663",),
+    "NIII-1750": ("NIII-1750",),
+    "CIII-1907": ("CIII-1906", "CIII-1906x"),
+    "CIII-1909": ("CIII-1908", "CIII-1906x"),
+    "MgII-2796": ("MgII",),
+    "MgII-2803": ("MgII",),
+    "NeV-3346": ("NeV-3346",),
+    "NeV-3426": ("NeVI-3426",),
+    "OII-3726": ("OII",),
+    "OII-3729": ("OII",),
+    "H10": ("H10",),
+    "H9": ("H9",),
+    "NeIII-3869": ("NeIII-3867",),
+    "HeI-3889": ("HeI-3889",),
+    "H8": ("H8",),
+    "NeIII-3967": ("NeIII-3968",),
+    "H7": ("H7",),
+    "Hd": ("Hd",),
+    "Hg": ("Hg",),
+    "OIII-4363": ("OIII-4363",),
+    "HeI-4471": ("HeI-4472",),
+    "HeII-4686": ("HeII-4687",),
+    "Hb": ("Hb",),
+    "OIII-4959": ("OIII-4959", "OIII"),
+    "OIII-5007": ("OIII-5007", "OIII"),
+    "OI-5577": ("OI-5578",),
+    "HeI-5876": ("HeI-5877",),
+    "OI-6300": ("OI-6302",),
+    "SIII-6312": ("SIII-6314",),
+    "OI-6364": ("OI-6302",),
+    "NII-6548": ("NII-6549", "NII"),
+    "Ha": ("Ha",),
+    "NII-6584": ("NII-6584", "NII"),
+    "HeI-6678": ("HeI-6680",),
+    "SII-6716": ("SII-6717", "SII"),
+    "SII-6731": ("SII-6731", "SII"),
+    "HeI-7065": ("HeI-7065",),
+    "ArIII-7136": ("ArIII-7138",),
+    "OII-7320": ("OII-7323", "OII-7325"),
+    "OII-7330": ("OII-7332", "OII-7325"),
+    "ArIII-7751": ("ArIII-7753",),
+    "Pa10": ("Pa10",),
+    "SIII-9069": ("SIII-9068", "SIII"),
+    "Pa9": ("Pa9",),
+    "SIII-9531": ("SIII-9531", "SIII"),
+    "Pa8": ("Pa8",),
+    "PaD": ("PaD",),
+    "HeI-10830": ("HeI-1083",),
+    "PaG": ("PaG",),
+    "FeII-12570": ("FeII-12570",),
+    "PaB": ("PaB",),
+    "FeII-16440": ("FeII-16440",),
+    "BrF": ("BrF",),
+    "BrE": ("BrE",),
+    "PaA": ("PaA",),
+    "BrD": ("BrD",),
+    "BrG": ("BrG",),
+    "BrB": ("BrB",),
+    "BrA": ("BrA",),
+}
 
 
 @dataclass
@@ -76,7 +149,6 @@ class GrizliTemplateSampler(TemplateSampler):
     """
 
     sampler_type: str = "grizli"
-    line_name_key: str = "grizli"
     config_cls: type[ConfigSection] = GrizliSamplerConfig
 
     def __init__(
@@ -265,9 +337,22 @@ class GrizliTemplateSampler(TemplateSampler):
         out[valid] = self.temp_flux_arr[flat_models[valid]]
         self.model_spectra = out
 
+    def _match_grizli_name(
+        self, grizli_name: str, *, broad_only: bool = False
+    ) -> NDArray[np.bool_]:
+        """
+        Return a mask matching a ``grizli`` name in `self.temp_names`.
+        """
+        clean = str(grizli_name).removeprefix("line ").strip()
+        if broad_only:
+            candidates = [f"line broad {clean}", f"line agn {clean}"]
+        else:
+            candidates = [f"line {clean}", f"line broad {clean}", f"line agn {clean}"]
+        return np.isin(self.temp_names, candidates)
+
     def gen_emline_spectra(
         self,
-        emline: str | ArrayLike | None,
+        emline: str | LineSpec | ArrayLike | None,
         cpu_count: int | None = None,
     ) -> None:
         """
@@ -282,14 +367,17 @@ class GrizliTemplateSampler(TemplateSampler):
 
         Parameters
         ----------
-        emline : str | ArrayLike | None
-            The `grizli` name(s) of one or more emission lines (e.g.
-            ``"Ha"``, ``"OIII-5007"``, ``"Hb"``) to retain in the output
-            spectra. If ``"Ha"`` is present, ``"NII"`` is also included;
-            line aliases such as ``"OIII-5007"``, ``"OIII-4959"``, and
-            ``"SIII-9530"``/``"SIII-9068"`` fall back to ``"OIII"`` and
-            ``"SIII"``. If ``None``, all emission line templates indicated
-            by `self.temp_is_line` are included.
+        emline : str, LineSpec, or array_like thereof, optional
+            Canonical ``wfss-tools`` emission-line name(s) (e.g. ``"Ha"``,
+            ``"Ha+NII"``, ``"OIII-5007"``, ``"HeI-10830"``), `LineSpec`
+            objects, or native `grizli` template names (e.g. ``"HeI-1083"``,
+            ``"NeIII-3867"``). Pure ``"Ha"`` selects only ``"line Ha"``,
+            one must request ``"Ha+NII"`` to include ``[NII]``. Individual
+            doublet components (e.g. ``"OIII-5007"``, ``"SIII-9531"``) fall
+            back to loaded `grizli` doublet templates (``"OIII"``,
+            ``"SIII"``) when the split component is not present. If
+            ``None``, all emission line templates indicated by
+            `self.temp_is_line` are included.
         cpu_count : int or None, optional
             Accepted for interface parity with `BagpipesTemplateSampler`;
             unused because empirical template selection is vectorised
@@ -301,32 +389,34 @@ class GrizliTemplateSampler(TemplateSampler):
             line_mask = self.temp_is_line
         else:
             line_mask = np.zeros_like(self.temp_names, dtype=bool)
-            raw_lines = [
-                str(e).removeprefix("line ").strip() for e in np.atleast_1d(emline)
-            ]
-            expanded: list[str] = []
-            for name in raw_lines:
-                expanded.append(name)
-                if name == "Ha":
-                    expanded.append("NII")
+            raw_items = (
+                [emline]
+                if isinstance(emline, (str, LineSpec))
+                else list(np.atleast_1d(emline))
+            )
+            for item in raw_items:
+                if isinstance(item, str):
+                    direct = self._match_grizli_name(item)
+                    if np.any(direct):
+                        line_mask |= direct
+                        continue
 
-            alias_map = {
-                "OIII-5007": ("OIII",),
-                "OIII-4959": ("OIII",),
-                "SIII-9530": ("SIII-9531", "SIII"),
-                "SIII-9531": ("SIII",),
-                "SIII-9068": ("SIII",),
-            }
-            for name in expanded:
-                direct = [f"line {name}", f"line broad {name}", f"line agn {name}"]
-                matched = np.isin(self.temp_names, direct)
-                if not np.any(matched) and name in alias_map:
-                    for alt in alias_map[name]:
-                        matched |= np.isin(
-                            self.temp_names,
-                            [f"line {alt}", f"line broad {alt}", f"line agn {alt}"],
-                        )
-                line_mask |= matched
+                spec = resolve_line(item)
+
+                # Check direct template match for blend name first (e.g. "Ha+NII")
+                blend_direct = self._match_grizli_name(
+                    spec.name, broad_only=spec.is_broad
+                )
+                if np.any(blend_direct):
+                    line_mask |= blend_direct
+                    continue
+
+                for comp in spec.components:
+                    for alt in _CANONICAL_TO_GRIZLI.get(comp, (comp,)):
+                        matched = self._match_grizli_name(alt, broad_only=spec.is_broad)
+                        if np.any(matched):
+                            line_mask |= matched
+                            break
 
         emline_temps = np.zeros_like(self.temp_flux_arr)
         emline_temps[line_mask] = self.temp_flux_arr[line_mask]

@@ -287,36 +287,23 @@ def _validate_spec_wavs(value: Any) -> list[float] | None:
     ]
 
 
-def _validate_use_lines(value: Any) -> list[dict[str, Any]] | None:
-    """Validate ``fitting.use_lines``."""
+def _validate_use_lines(value: Any) -> list[str] | None:
+    """Validate ``fitting.use_lines`` as canonical emission-line names."""
     if value is None:
         return None
     if not _is_sequence_like(value):
-        raise ValueError("`fitting.use_lines` must be a list of line dictionaries.")
+        raise ValueError("`fitting.use_lines` must be a list of canonical line names.")
+    from wfss_tools.samplers.lines import resolve_line
+
     items = list(value)
-    out: list[dict[str, Any]] = []
+    out: list[str] = []
     for idx, entry in enumerate(items):
-        if not isinstance(entry, Mapping):
+        if not isinstance(entry, str):
             raise ValueError(
-                f"`fitting.use_lines[{idx}]` must be a mapping, "
+                f"`fitting.use_lines[{idx}]` must be a string line name, "
                 f"got {type(entry).__name__}."
             )
-        line = _to_plain_dict(entry)
-        if "wave" not in line:
-            raise ValueError(
-                f"`fitting.use_lines[{idx}]` is missing required key 'wave'."
-            )
-        line["wave"] = float(
-            validate_number(
-                line["wave"], f"fitting.use_lines[{idx}].wave", strictly_positive=True
-            )
-        )
-        if not any(k in line for k in ("name", "grizli", "cloudy")):
-            raise ValueError(
-                f"`fitting.use_lines[{idx}]` must define at least one of "
-                "'name', 'grizli', or 'cloudy'."
-            )
-        out.append(line)
+        out.append(resolve_line(entry).name)
     return out
 
 
@@ -983,8 +970,10 @@ class FittingConfig(ConfigSection):
         Export stacked 2D science and model FITS files.
     save_lines : bool
         Export drizzled 2D emission-line FITS and PNG maps.
-    use_lines : list[dict[str, Any]] | None
-        Optional custom emission-line list overriding ``CLOUDY_LINE_MAP``.
+    use_lines : list[str] | None
+        Optional custom emission-line list of canonical ``wfss-tools`` line
+        names (such as ``"Ha+NII"``, ``"OIII-5007"``, or ``"Ha_broad"``)
+        overriding ``DEFAULT_USE_LINES``.
     n_cores : int | None
         Stage 3 CPU core override (inherits ``resources.n_cores`` if
         ``None``).
@@ -1006,7 +995,7 @@ class FittingConfig(ConfigSection):
     checkpoint_interval: int = 1
     save_stacks: bool = True
     save_lines: bool = True
-    use_lines: list[dict[str, Any]] | None = None
+    use_lines: list[str] | None = None
     n_cores: int | None = None
     n_workers: int | None = None
     nnls: NNLSConfig = field(default_factory=NNLSConfig)

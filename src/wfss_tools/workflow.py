@@ -19,6 +19,11 @@ from wfss_tools.backends.base import SpectralDataModel
 from wfss_tools.config import WFSSConfig, load_config, resolve_n_cores, resolve_paths
 from wfss_tools.fitting.multiregion import MultiRegionFit
 from wfss_tools.imaging.aligner import BeamAligner
+from wfss_tools.samplers.agn import (
+    AGNSamplerConfig,
+    AGNTemplateSampler,
+    select_nuclear_regions,
+)
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
 from wfss_tools.utils import (
     configure_worker_environment,
@@ -683,6 +688,26 @@ class MultiRegionManager:
                     region_ids=grism_fitter.regions_seg_ids,
                     **sampler_kwargs,
                 )
+
+                if "agn" in self.config.sampler.plugins:
+                    agn_cfg = self.config.sampler.plugin_config("agn", AGNSamplerConfig)
+                    if agn_cfg.enabled:
+                        agn_region_idxs = select_nuclear_regions(
+                            seg_map=grism_fitter.regions_seg_map,
+                            seg_wcs=grism_fitter.regions_seg_wcs,
+                            region_ids=grism_fitter.regions_seg_ids,
+                            ra=grism_fitter.ra,
+                            dec=grism_fitter.dec,
+                            radius_arcsec=agn_cfg.nuclear_radius_arcsec,
+                            explicit_region_ids=agn_cfg.region_ids,
+                        )
+                        sampler = AGNTemplateSampler.from_config(
+                            base_sampler=sampler,
+                            config=agn_cfg,
+                            redshift=self.obj_z,
+                            agn_region_idxs=agn_region_idxs,
+                            spec_wavs=sampler_kwargs.get("spec_wavs"),
+                        )
 
                 return grism_fitter.fit_at_z(
                     self.obj_z,
