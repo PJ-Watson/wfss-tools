@@ -366,14 +366,15 @@ def resolve_line(entry: str | LineSpec) -> LineSpec:
     Resolve a canonical name, alias, blend, or `LineSpec`.
 
     This currently supports:
-    - Canonical names and common `grizli` / CIGALE / human aliases
+
+    * Canonical names and common `grizli` / CIGALE / human aliases
       (e.g. ``"Ha"``, ``"OIII-5007"``, ``"[OIII] 5007"``, ``"HeI-1083"``,
       ``"line.Halpha"``, ``"line.OIII-500.7"``).
-    - Explicit blends separated by ``"+"`` (e.g. ``"Ha+NII"``,
+    * Explicit blends separated by ``"+"`` (e.g. ``"Ha+NII"``,
       ``"Hb+OIII"``, ``"OIII-4959+OIII-5007"``).
-    - Broad kinematic qualifiers (e.g. ``"Ha_broad"``, ``"broad Ha"``,
+    * Broad kinematic qualifiers (e.g. ``"Ha_broad"``, ``"broad Ha"``,
       ``"agn_broad_Hb"``).
-    - Already-constructed `LineSpec` instances (returned unchanged).
+    * Already-constructed `LineSpec` instances (returned unchanged).
 
     Parameters
     ----------
