@@ -17,10 +17,8 @@ from wfss_tools.samplers.lines import (
     CANONICAL_ATOMIC_LINES,
     CANONICAL_BLENDS,
     CANONICAL_LINES,
-    CLOUDY_LINE_MAP,
     DEFAULT_USE_LINES,
     LineSpec,
-    parse_line_request,
     resolve_line,
 )
 
@@ -31,11 +29,9 @@ __all__ = [
     "CANONICAL_ATOMIC_LINES",
     "CANONICAL_BLENDS",
     "CANONICAL_LINES",
-    "CLOUDY_LINE_MAP",
     "DEFAULT_USE_LINES",
     "LineSpec",
     "TemplateSampler",
-    "parse_line_request",
     "resolve_line",
     "select_nuclear_regions",
 ]

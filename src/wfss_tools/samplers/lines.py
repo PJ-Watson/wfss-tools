@@ -15,9 +15,7 @@ canonical identifiers into their native formats (Cloudy labels for
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 __all__ = [
     "LineSpec",
@@ -25,10 +23,8 @@ __all__ = [
     "CANONICAL_BLENDS",
     "CANONICAL_LINES",
     "DEFAULT_USE_LINES",
-    "CLOUDY_LINE_MAP",
     "normalise_line_token",
     "resolve_line",
-    "parse_line_request",
 ]
 
 
@@ -36,9 +32,6 @@ __all__ = [
 class LineSpec:
     """
     The canonical representation of an atomic or blended emission line.
-
-    This dataclass is used as the definition of an emission line internally
-    for ``wfss-tools``, and supports backend-specific keys if required.
 
     Attributes
     ----------
@@ -54,17 +47,12 @@ class LineSpec:
     is_broad : bool
         If ``True``, marks an explicit broad kinematic component request
         (e.g. ``"Ha_broad"``).
-    backend_overrides : dict[str, Any]
-        Optional explicit backend-specific keys (e.g. ``"cloudy"``,
-        ``"grizli"``, ``"cigale"``) preserved when a user supplies a custom
-        or legacy dictionary entry.
     """
 
     name: str
     wave: float
     components: tuple[str, ...] = ()
     is_broad: bool = False
-    backend_overrides: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.components:
@@ -257,14 +245,12 @@ def normalise_line_token(name: str) -> str:
     Parameters
     ----------
     name : str
-        Raw emission-line identifier (canonical, Cloudy, `grizli`, CIGALE,
-        or human-readable).
+        Raw emission-line identifier.
 
     Returns
     -------
     str
-        Lowercase alphanumeric token stripped of brackets, spaces, hyphens,
-        and punctuation.
+        Lowercase alphanumeric lookup token.
     """
     text = str(name).strip()
     low = text.lower()
@@ -283,210 +269,57 @@ def normalise_line_token(name: str) -> str:
 
 
 # Normalised alias -> canonical key in CANONICAL_LINES.
-# Includes human, grizli, Cloudy (bagpipes), and CIGALE variants.
+# Includes standard and grizli variants, CIGALE names are automatically
+# registered after normalisation.
 # This _should_ cover all combinations I can think of, but I'm sure I'll
 # be pleasantly surprised by user input
 _ALIAS_TO_CANONICAL: dict[str, str] = {
-    # Hydrogen Lyman / Balmer / Paschen / Brackett
-    "lya": "Lya",
+    # Hydrogen transcribed greek letters
     "lyalpha": "Lya",
-    "h1121567a": "Lya",
-    "ha": "Ha",
     "halpha": "Ha",
-    "h1656280a": "Ha",
-    "h1656281a": "Ha",
-    "halpha6563": "Ha",
-    "hb": "Hb",
     "hbeta": "Hb",
-    "h1486132a": "Hb",
-    "h1486133a": "Hb",
-    "hg": "Hg",
     "hgamma": "Hg",
-    "h1434046a": "Hg",
-    "hd": "Hd",
     "hdelta": "Hd",
-    "h1410173a": "Hd",
-    "h7": "H7",
     "hepsilon": "H7",
-    "h1397007a": "H7",
-    "h8": "H8",
-    "h1388905a": "H8",
-    "h9": "H9",
-    "h1383538a": "H9",
-    "h10": "H10",
-    "h1379790a": "H10",
-    "paa": "PaA",
     "paalpha": "PaA",
-    "h1187510m": "PaA",
-    "pab": "PaB",
     "pabeta": "PaB",
-    "h1128181m": "PaB",
-    "pag": "PaG",
     "pagamma": "PaG",
-    "h1109381m": "PaG",
-    "pad": "PaD",
     "padelta": "PaD",
-    "h1100494m": "PaD",
-    "pa8": "Pa8",
-    "h1954597a": "Pa8",
-    "pa9": "Pa9",
-    "h1922902a": "Pa9",
-    "pa10": "Pa10",
-    "h1901491a": "Pa10",
-    "bra": "BrA",
     "bralpha": "BrA",
-    "brb": "BrB",
     "brbeta": "BrB",
-    "brg": "BrG",
     "brgamma": "BrG",
-    "h1216553m": "BrG",
-    "brd": "BrD",
-    "h1194456m": "BrD",
-    "bre": "BrE",
-    "h1181741m": "BrE",
-    "brf": "BrF",
-    "h1173621m": "BrF",
-    # UV / AGN lines
-    "nv1240": "NV-1240",
+    # Common shorthand / grizli / air-vs-vac rounded variants
     "nv": "NV-1240",
-    "niv1487": "NIV-1487",
     "civ": "CIV-1549",
-    "civ1549": "CIV-1549",
-    "civ1548": "CIV-1549",
-    "civ1551": "CIV-1549",
-    "c4154900a": "CIV-1549",
-    "c4154819a": "CIV-1549",
-    "c4155077a": "CIV-1549",
-    "heii1640": "HeII-1640",
-    "he2164041a": "HeII-1640",
-    "oiii1661": "OIII-1661",
-    "o3166081a": "OIII-1661",
-    "oiii1666": "OIII-1666",
-    "o3166615a": "OIII-1666",
-    "oiii1663": "OIII-1663",
-    "niii1750": "NIII-1750",
-    "ciii": "CIII",
     "ciii1906x": "CIII",
     "ciii1906": "CIII-1907",
-    "ciii1907": "CIII-1907",
-    "c3190668a": "CIII-1907",
     "ciii1908": "CIII-1909",
-    "ciii1909": "CIII-1909",
-    "c3190873a": "CIII-1909",
-    "mgii": "MgII",
     "mgii2799": "MgII",
-    "mgii2798": "MgII",
-    "mg2279800a": "MgII",
-    "mgii2796": "MgII-2796",
-    "mg2279553a": "MgII-2796",
-    "mgii2803": "MgII-2803",
-    "mg2280271a": "MgII-2803",
-    "mg2280270a": "MgII-2803",
-    # Neon
-    "nev3346": "NeV-3346",
-    "nev3426": "NeV-3426",
     "nevi3426": "NeV-3426",  # grizli legacy typo for [NeV] 3426
-    "neiii3869": "NeIII-3869",
-    "neiii3867": "NeIII-3869",  # grizli label
-    "neiii3868": "NeIII-3869",
-    "ne3386876a": "NeIII-3869",
-    "neiii3967": "NeIII-3967",
-    "neiii3968": "NeIII-3967",  # grizli label
-    "ne3396747a": "NeIII-3967",
-    # Oxygen
-    "oii": "OII",
     "oii3727": "OII",
-    "oii3726": "OII-3726",
-    "o2372603a": "OII-3726",
-    "oii3729": "OII-3729",
-    "o2372881a": "OII-3729",
-    "oiii": "OIII",
-    "oiii4363": "OIII-4363",
-    "o3436321a": "OIII-4363",
-    "oiii4959": "OIII-4959",
-    "oiii4959a": "OIII-4959",
+    "neiii3867": "NeIII-3869",
+    "neiii3968": "NeIII-3967",
+    "hei4472": "HeI-4471",
+    "heii4687": "HeII-4686",
     "oiii4960": "OIII-4959",
-    "o3495891a": "OIII-4959",
-    "oiii5007": "OIII-5007",
     "oiii5008": "OIII-5007",
-    "o3500684a": "OIII-5007",
-    "oi5577": "OI-5577",
-    "oi5578": "OI-5577",  # grizli label
-    "o1557734a": "OI-5577",
-    "oi": "OI",
-    "oi6300": "OI-6300",
-    "oi6302": "OI-6300",  # grizli label
-    "o1630030a": "OI-6300",
-    "oi6364": "OI-6364",
-    "oi6365": "OI-6364",
-    "o1636378a": "OI-6364",
-    "oii7325": "OII-7325",
-    "oii7320": "OII-7320",
-    "oii7323": "OII-7320",  # grizli label
-    "blnd732300a": "OII-7320",
-    "oii7330": "OII-7330",
-    "oii7332": "OII-7330",  # grizli label
-    "blnd733200a": "OII-7330",
-    # Helium
-    "hei3889": "HeI-3889",
-    "he1388864a": "HeI-3889",
-    "hei4471": "HeI-4471",
-    "hei4472": "HeI-4471",  # grizli label
-    "blnd447150a": "HeI-4471",
-    "heii4686": "HeII-4686",
-    "heii4687": "HeII-4686",  # grizli label
-    "he2468568a": "HeII-4686",
-    "hei5876": "HeI-5876",
-    "hei5877": "HeI-5876",  # grizli label
-    "blnd587566a": "HeI-5876",
-    "hei6678": "HeI-6678",
-    "hei6680": "HeI-6678",  # grizli label
-    "he1667815a": "HeI-6678",
-    "hei7065": "HeI-7065",
-    "he1706522a": "HeI-7065",
-    "hei10830": "HeI-10830",
-    "hei1083": "HeI-10830",  # grizli truncated label
-    "he110830m": "HeI-10830",
-    "blnd108302m": "HeI-10830",
-    # Nitrogen
-    "nii": "NII",
-    "nii6548": "NII-6548",
-    "nii6549": "NII-6548",  # grizli label
-    "n2654805a": "NII-6548",
-    "nii6584": "NII-6584",
+    "oi5578": "OI-5577",
+    "hei5877": "HeI-5876",
+    "oi6302": "OI-6300",
+    "siii6314": "SIII-6312",
+    "nii6549": "NII-6548",
     "nii6583": "NII-6584",
     "nii6585": "NII-6584",
-    "n2658345a": "NII-6584",
-    # Sulphur & Argon & Iron
-    "sii": "SII",
-    "sii6716": "SII-6716",
-    "sii6717": "SII-6716",  # grizli label
+    "hei6680": "HeI-6678",
+    "sii6717": "SII-6716",
     "sii6718": "SII-6716",
-    "s2671644a": "SII-6716",
-    "sii6731": "SII-6731",
-    "sii6732": "SII-6731",
-    "s2673082a": "SII-6731",
-    "siii": "SIII",
-    "siii6312": "SIII-6312",
-    "siii6314": "SIII-6312",  # grizli label
-    "s3631206a": "SIII-6312",
-    "siii9069": "SIII-9069",
-    "siii9068": "SIII-9069",  # grizli label
-    "siii9071": "SIII-9069",
-    "s3906862a": "SIII-9069",
-    "siii9531": "SIII-9531",
-    "siii9530": "SIII-9531",  # Cloudy/legacy label
-    "siii9533": "SIII-9531",
-    "s3953062a": "SIII-9531",
-    "ariii7136": "ArIII-7136",
-    "ariii7138": "ArIII-7136",  # grizli label
-    "ar3713579a": "ArIII-7136",
-    "ariii7751": "ArIII-7751",
-    "ariii7753": "ArIII-7751",  # grizli label
-    "ar3775111a": "ArIII-7751",
-    "feii12570": "FeII-12570",
-    "fe2125668m": "FeII-12570",
-    "feii16440": "FeII-16440",
+    "ariii7138": "ArIII-7136",
+    "oii7323": "OII-7320",
+    "oii7332": "OII-7330",
+    "ariii7753": "ArIII-7751",
+    "siii9068": "SIII-9069",
+    "siii9530": "SIII-9531",
+    "hei1083": "HeI-10830",
 }
 
 # Register canonical keys themselves and CIGALE-style nanometre aliases
@@ -524,41 +357,28 @@ def _lookup_single_canonical(token_str: str) -> LineSpec | None:
     stripped = str(token_str).strip()
     if stripped in CANONICAL_LINES:
         return CANONICAL_LINES[stripped]
-    norm = normalise_line_token(stripped)
-    canon = _ALIAS_TO_CANONICAL.get(norm)
-    if canon is not None:
-        return CANONICAL_LINES[canon]
-    return None
+    canon = _ALIAS_TO_CANONICAL.get(normalise_line_token(stripped))
+    return CANONICAL_LINES[canon] if canon is not None else None
 
 
-def resolve_line(
-    entry: str | LineSpec | Mapping[str, Any],
-    *,
-    strict: bool = True,
-) -> LineSpec:
+def resolve_line(entry: str | LineSpec) -> LineSpec:
     """
-    Resolve a canonical name, alias, blend, or custom dict to a `LineSpec`.
+    Resolve a canonical name, alias, blend, or `LineSpec`.
 
     This currently supports:
-    - Canonical names and known Cloudy / `grizli` / CIGALE / human aliases
+    - Canonical names and common `grizli` / CIGALE / human aliases
       (e.g. ``"Ha"``, ``"OIII-5007"``, ``"[OIII] 5007"``, ``"HeI-1083"``,
-      ``"H  1  6562.80A"``, ``"line.Halpha"``).
+      ``"line.Halpha"``, ``"line.OIII-500.7"``).
     - Explicit blends separated by ``"+"`` (e.g. ``"Ha+NII"``,
       ``"Hb+OIII"``, ``"OIII-4959+OIII-5007"``).
     - Broad kinematic qualifiers (e.g. ``"Ha_broad"``, ``"broad Ha"``,
       ``"agn_broad_Hb"``).
-    - Legacy or custom dictionaries containing ``"wave"`` and at least one
-      of ``"name"``, ``"grizli"``, or ``"cloudy"`` (preserving any explicit
-      backend keys in ``backend_overrides``).
+    - Already-constructed `LineSpec` instances (returned unchanged).
 
     Parameters
     ----------
-    entry : str, LineSpec, or Mapping[str, Any]
-        Line specification to normalise.
-    strict : bool, optional
-        If ``True`` (default), raise `ValueError` for unknown string line
-        identifiers. If ``False``, return a fallback `LineSpec` with
-        ``wave=0.0`` and ``components=(stripped,)``.
+    entry : str or LineSpec
+        Line identifier or pre-constructed `LineSpec` to normalise.
 
     Returns
     -------
@@ -568,120 +388,48 @@ def resolve_line(
     Raises
     ------
     ValueError
-        If ``strict=True`` and a string line name is unrecognised, or if a
-        mapping entry lacks required ``"wave"`` or identifier keys.
+        If a string line identifier is empty, malformed, or not recognised.
     TypeError
-        If ``entry`` is not a ``str``, `LineSpec`, or ``Mapping``.
+        If ``entry`` is neither a ``str`` nor a `LineSpec`.
     """
     if isinstance(entry, LineSpec):
         return entry
 
-    if isinstance(entry, Mapping):
-        if "wave" not in entry:
-            raise ValueError("Line mapping entry is missing required key 'wave'.")
-        wave = float(entry["wave"])
-        if wave <= 0.0:
-            raise ValueError(f"Line 'wave' must be strictly positive, got {wave!r}.")
-
-        raw_name = entry.get("name", entry.get("grizli"))
-        if raw_name is None:
-            cloudy_val = entry.get("cloudy")
-            if isinstance(cloudy_val, str):
-                raw_name = cloudy_val
-            elif cloudy_val:
-                raw_name = str(list(cloudy_val)[0])
-        if raw_name is None or not str(raw_name).strip():
-            raise ValueError(
-                "Line mapping must define at least one of 'name', 'grizli', "
-                "or 'cloudy'."
-            )
-        name_str = str(raw_name).strip()
-        is_broad, inner = _strip_broad_qualifier(name_str)
-
-        overrides: dict[str, Any] = {}
-        for key, val in entry.items():
-            if key not in {"name", "wave"}:
-                overrides[str(key)] = val
-
-        matched = _resolve_string(inner, strict=False)
-        if matched is not None:
-            components = matched.components
-            canon_name = f"{matched.name}_broad" if is_broad else name_str
-        else:
-            components = (inner,)
-            canon_name = f"{inner}_broad" if is_broad else name_str
-
-        return LineSpec(
-            name=canon_name,
-            wave=wave,
-            components=components,
-            is_broad=is_broad,
-            backend_overrides=overrides,
+    if not isinstance(entry, str):
+        raise TypeError(
+            f"Unsupported emission-line entry of type {type(entry).__name__!r}; "
+            "expected str or LineSpec."
         )
 
-    if isinstance(entry, str):
-        spec = _resolve_string(entry, strict=strict)
-        if spec is None:
-            stripped = entry.strip()
-            is_broad, inner = _strip_broad_qualifier(stripped)
-            return LineSpec(
-                name=stripped,
-                wave=0.0,
-                components=(inner,),
-                is_broad=is_broad,
-            )
-        return spec
-
-    raise TypeError(
-        f"Unsupported emission-line entry of type {type(entry).__name__!r}; "
-        "expected str, LineSpec, or mapping."
-    )
-
-
-def _resolve_string(raw: str, *, strict: bool) -> LineSpec | None:
-    """
-    Resolve a string line identifier (including blends and broad lines).
-    """
-    stripped = str(raw).strip()
+    stripped = entry.strip()
     if not stripped:
-        if strict:
-            raise ValueError("Emission-line name cannot be empty.")
-        return None
+        raise ValueError("Emission-line name cannot be empty.")
 
     is_broad, inner = _strip_broad_qualifier(stripped)
 
-    # Check direct canonical or single-alias match first (covers standard
-    # blends such as "Ha+NII", "OIII", "OII", "SII", "CIII", "MgII").
-    direct = _lookup_single_canonical(inner)
-    if direct is not None:
-        if is_broad:
-            return LineSpec(
-                name=f"{direct.name}_broad",
-                wave=direct.wave,
-                components=direct.components,
-                is_broad=True,
-            )
-        return direct
-
-    # Support arbitrary user blends separated by "+"
-    # (e.g. "Hb+OIII", "Ha+NII+SII").
     if "+" in inner:
+        if inner in CANONICAL_LINES:
+            direct = CANONICAL_LINES[inner]
+            if is_broad:
+                return LineSpec(
+                    name=f"{direct.name}_broad",
+                    wave=direct.wave,
+                    components=direct.components,
+                    is_broad=True,
+                )
+            return direct
         parts = [p.strip() for p in inner.split("+")]
         if any(not p for p in parts):
-            if strict:
-                raise ValueError(f"Malformed blended line specification: {raw!r}.")
-            return None
+            raise ValueError(f"Malformed blended line specification: {entry!r}.")
         resolved_parts: list[LineSpec] = []
         for part in parts:
             sub = _lookup_single_canonical(part)
             if sub is None:
-                if strict:
-                    known = ", ".join(sorted(CANONICAL_LINES))
-                    raise ValueError(
-                        f"Unknown emission-line component {part!r} in {raw!r}. "
-                        f"Known canonical lines: {known}."
-                    )
-                return None
+                known = ", ".join(sorted(CANONICAL_LINES))
+                raise ValueError(
+                    f"Unknown emission-line component {part!r} in {entry!r}. "
+                    f"Known canonical lines: {known}."
+                )
             resolved_parts.append(sub)
 
         ordered_comps: list[str] = []
@@ -697,172 +445,20 @@ def _resolve_string(raw: str, *, strict: bool) -> LineSpec | None:
             is_broad=is_broad,
         )
 
-    # Should we just enforce this all the time? Might make it more
-    # difficult for users switching from other packages though
-    if strict:
-        known = ", ".join(sorted(CANONICAL_LINES))
-        raise ValueError(
-            f"Unknown emission line {raw!r}. Use a canonical name (e.g. "
-            f"'Ha+NII', 'OIII-5007', 'Hb', 'PaB') or a custom dict with "
-            f"'name' and 'wave'. Known canonical lines: {known}."
-        )
-    return None
+    direct = _lookup_single_canonical(inner)
+    if direct is not None:
+        if is_broad:
+            return LineSpec(
+                name=f"{direct.name}_broad",
+                wave=direct.wave,
+                components=direct.components,
+                is_broad=True,
+            )
+        return direct
 
-
-def parse_line_request(
-    emline: str | LineSpec | Mapping[str, Any] | list[Any] | tuple[Any, ...],
-) -> list[LineSpec]:
-    """
-    Parse one or more emission-line specifications into `LineSpec` objects.
-
-    Unlike ``resolve_line(..., strict=True)``, unrecognised raw strings
-    (such as custom Cloudy or backend-native template names) are preserved
-    as fallback `LineSpec` objects rather than raising, allowing individual
-    samplers to attempt native pass-through matching.
-
-    Parameters
-    ----------
-    emline : str, LineSpec, Mapping, or sequence thereof
-        Single line identifier or sequence of line identifiers.
-
-    Returns
-    -------
-    list[LineSpec]
-        Normalised list of `LineSpec` entries.
-    """
-    if isinstance(emline, (str, LineSpec, Mapping)):
-        items: list[Any] = [emline]
-    else:
-        items = list(emline)
-    return [resolve_line(item, strict=False) for item in items]
-
-
-# Backwards-compatible JWST/NIRISS emission-line table mapping canonical
-# names to legacy Cloudy and `grizli` keys with rest-frame vacuum
-# wavelengths. Should swap to `DEFAULT_USE_LINES` and `resolve_line` in
-# any new code.
-CLOUDY_LINE_MAP: list[dict[str, Any]] = [
-    # Paschen series
-    {
-        "cloudy": ["H  1  1.87510m"],
-        "grizli": "PaA",
-        "name": "PaA",
-        "wave": CANONICAL_ATOMIC_LINES["PaA"].wave,
-    },
-    {
-        "cloudy": ["H  1  1.28181m"],
-        "grizli": "PaB",
-        "name": "PaB",
-        "wave": CANONICAL_ATOMIC_LINES["PaB"].wave,
-    },
-    {
-        "cloudy": ["H  1  1.09381m"],
-        "grizli": "PaG",
-        "name": "PaG",
-        "wave": CANONICAL_ATOMIC_LINES["PaG"].wave,
-    },
-    {
-        "cloudy": ["H  1  1.00494m"],
-        "grizli": "PaD",
-        "name": "PaD",
-        "wave": CANONICAL_ATOMIC_LINES["PaD"].wave,
-    },
-    # Balmer Series
-    {
-        "cloudy": [
-            "H  1  6562.80A",
-            "N  2  6583.45A",
-            "N  2  6548.05A",
-        ],
-        "grizli": "Ha+NII",
-        "name": "Ha",
-        "wave": CANONICAL_ATOMIC_LINES["Ha"].wave,
-    },
-    {
-        "cloudy": ["H  1  4861.32A"],
-        "grizli": "Hb",
-        "name": "Hb",
-        "wave": CANONICAL_ATOMIC_LINES["Hb"].wave,
-    },
-    # Oxygen
-    {
-        "cloudy": ["O  3  5006.84A"],
-        "grizli": "OIII-5007",
-        "name": "OIII-5007",
-        "wave": CANONICAL_ATOMIC_LINES["OIII-5007"].wave,
-    },
-    {
-        "cloudy": ["O  3  4958.91A"],
-        "grizli": "OIII-4959",
-        "name": "OIII-4959",
-        "wave": CANONICAL_ATOMIC_LINES["OIII-4959"].wave,
-    },
-    {
-        "cloudy": ["O  3  4363.21A"],
-        "grizli": "OIII-4363",
-        "name": "OIII-4363",
-        "wave": CANONICAL_ATOMIC_LINES["OIII-4363"].wave,
-    },
-    {
-        "cloudy": [
-            "O  2  3726.03A",
-            "O  2  3728.81A",
-        ],
-        "grizli": "OII",
-        "name": "OII",
-        "wave": CANONICAL_BLENDS["OII"].wave,
-    },
-    # Sulphur
-    {
-        "cloudy": ["S  3  9530.62A"],
-        "grizli": "SIII-9531",
-        "name": "SIII-9531",
-        "wave": CANONICAL_ATOMIC_LINES["SIII-9531"].wave,
-    },
-    {
-        "cloudy": ["S  3  9068.62A"],
-        "grizli": "SIII-9068",
-        "name": "SIII-9069",
-        "wave": CANONICAL_ATOMIC_LINES["SIII-9069"].wave,
-    },
-    {
-        "cloudy": [
-            "S  2  6730.82A",
-            "S  2  6716.44A",
-        ],
-        "grizli": "SII",
-        "name": "SII",
-        "wave": CANONICAL_BLENDS["SII"].wave,
-    },
-    {
-        "cloudy": ["S  3  6312.06A"],
-        "grizli": "SIII-6314",
-        "name": "SIII-6312",
-        "wave": CANONICAL_ATOMIC_LINES["SIII-6312"].wave,
-    },
-    # Helium
-    {
-        "cloudy": ["Blnd  1.08302m"],
-        "grizli": "HeI-1083",
-        "name": "HeI-10830",
-        "wave": CANONICAL_ATOMIC_LINES["HeI-10830"].wave,
-    },
-    {
-        "cloudy": ["Blnd  5875.66A"],
-        "grizli": "HeI-5877",
-        "name": "HeI-5876",
-        "wave": CANONICAL_ATOMIC_LINES["HeI-5876"].wave,
-    },
-    {
-        "cloudy": ["He 1  3888.64A"],
-        "grizli": "HeI-3889",
-        "name": "HeI-3889",
-        "wave": CANONICAL_ATOMIC_LINES["HeI-3889"].wave,
-    },
-    {
-        "cloudy": ["Ne 3  3868.76A"],
-        "grizli": "NeIII-3867",
-        "name": "NeIII-3869",
-        "wave": CANONICAL_ATOMIC_LINES["NeIII-3869"].wave,
-    },
-]
+    known = ", ".join(sorted(CANONICAL_LINES))
+    raise ValueError(
+        f"Unknown emission line {entry!r}. Use a canonical name (e.g. "
+        f"'Ha+NII', 'OIII-5007', 'Hb', 'PaB') or a LineSpec. "
+        f"Known canonical lines: {known}."
+    )
