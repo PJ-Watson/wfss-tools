@@ -28,6 +28,7 @@ from wfss_tools.config import (
     validate_number,
 )
 from wfss_tools.samplers.base import TemplateSampler
+from wfss_tools.samplers.grizli import GrizliTemplateSampler
 from wfss_tools.sed.base import SEDFitResult, SEDFitter2D
 from wfss_tools.utils import atomic_write_path, dumps_numpy_json, loads_numpy_json
 
@@ -177,6 +178,148 @@ def create_synthetic_imaging_dataset(
         "info_dict": abs_info,
         "rel_info_dict": rel_info,
     }
+
+
+def write_three_region_binned_fits(
+    out_path: Path,
+    *,
+    ra: float = 150.0,
+    dec: float = 2.0,
+    pixscale_arcsec: float = 0.06,
+) -> dict[str, Any]:
+    """
+    Write a minimal 3-region binned photometry and ``SEG_MAP`` FITS file.
+
+    Parameters
+    ----------
+    out_path : Path
+        Destination FITS path (parent directories are created as needed).
+    ra : float, optional
+        Reference Right Ascension in degrees. By default ``150.0``.
+    dec : float, optional
+        Reference Declination in degrees. By default ``2.0``.
+    pixscale_arcsec : float, optional
+        Pixel scale in arcseconds per pixel. By default ``0.06``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary containing ``wcs``, ``shape``, and ``seg_map``.
+    """
+    shape = (24, 24)
+    wcs = make_tan_wcs(shape=shape, crval=(ra, dec), pixscale_arcsec=pixscale_arcsec)
+    seg_map = np.zeros(shape, dtype=np.int32)
+    # Region 1: central nucleus; Regions 2 & 3: east and west wings
+    seg_map[10:15, 10:15] = 1
+    seg_map[10:15, 15:20] = 2
+    seg_map[10:15, 5:10] = 3
+
+    phot_tbl = Table(
+        {
+            "bin_id": np.array([1, 2, 3], dtype=np.int32),
+            "flux_band_a": np.array([10.0, 5.0, 5.0]),
+            "err_band_a": np.array([0.5, 0.5, 0.5]),
+        }
+    )
+
+    hdul = fits.HDUList(
+        [
+            fits.PrimaryHDU(),
+            fits.BinTableHDU(phot_tbl, name="PHOT_CAT"),
+            fits.ImageHDU(data=seg_map, header=wcs.to_header(), name="SEG_MAP"),
+        ]
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    hdul.writeto(out_path, overwrite=True)
+    return {"wcs": wcs, "shape": shape, "seg_map": seg_map}
+
+
+def make_standalone_grizli_sampler(
+    tmp_path: Path,
+    line_names: list[str] | tuple[str, ...],
+    spec_wavs: NDArray[np.floating],
+    *,
+    region_ids: list[str] | tuple[str, ...] = ("1",),
+    line_fluxes: list[NDArray[np.floating]] | None = None,
+    veldisp: float = 50.0,
+    seed: int = 42,
+    filename: str = "grizli_standalone.h5",
+) -> GrizliTemplateSampler:
+    """
+    Create a standalone `GrizliTemplateSampler` by round-tripping through HDF5.
+
+    Prepends a flat continuum template (``"fsps_cont_0"``) ahead of the
+    requested emission-line templates.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Directory in which the temporary HDF5 archive is written.
+    line_names : list or tuple of str
+        Native `grizli` emission-line template names (e.g. ``"line Ha"``).
+    spec_wavs : ndarray of float
+        Observed-frame wavelength grid in Angstroms.
+    region_ids : list or tuple of str, optional
+        Ordered spatial region IDs. By default ``("1",)``.
+    line_fluxes : list of ndarray or None, optional
+        Optional explicit flux arrays matching ``line_names``. If ``None``
+        (default), distinct delta-spike templates are generated.
+    veldisp : float, optional
+        Stored velocity dispersion in km/s. By default ``50.0``.
+    seed : int, optional
+        Base PRNG seed stored in HDF5 attributes. By default ``42``.
+    filename : str, optional
+        Output HDF5 filename inside ``tmp_path``. By default
+        ``"grizli_standalone.h5"``.
+
+    Returns
+    -------
+    GrizliTemplateSampler
+        Reconstructed standalone empirical template sampler.
+    """
+    wavs_arr = np.asarray(spec_wavs, dtype=np.float64)
+    n_t = 1 + len(line_names)
+    flux_arr = np.zeros((n_t, len(wavs_arr)), dtype=np.float64)
+    flux_arr[0] = 1.0  # continuum
+
+    if line_fluxes is not None:
+        if len(line_fluxes) != len(line_names):
+            raise ValueError(
+                f"`line_fluxes` length ({len(line_fluxes)}) must match "
+                f"`line_names` length ({len(line_names)})."
+            )
+        for idx, arr in enumerate(line_fluxes, start=1):
+            flux_arr[idx] = np.asarray(arr, dtype=np.float64)
+    else:
+        for idx in range(1, n_t):
+            flux_arr[idx, (idx * 5) % len(wavs_arr)] = float(idx)
+
+    names = ["fsps_cont_0", *line_names]
+    is_line = np.array([False] + [True] * len(line_names), dtype=bool)
+    h5_path = tmp_path / filename
+
+    str_dtype = h5py.string_dtype(encoding="utf-8")
+    with h5py.File(h5_path, "w") as f:
+        grp = f.create_group("sampler")
+        grp.attrs["sampler_type"] = "grizli"
+        grp.attrs["veldisp"] = float(veldisp)
+        grp.attrs["seed"] = int(seed)
+        grp.create_dataset(
+            "posterior_ids",
+            data=np.asarray(region_ids, dtype=object),
+            dtype=str_dtype,
+        )
+        grp.create_dataset(
+            "temp_names",
+            data=np.asarray(names, dtype=object),
+            dtype=str_dtype,
+        )
+        grp.create_dataset("spec_wavs", data=wavs_arr)
+        grp.create_dataset("temp_flux_arr", data=flux_arr)
+        grp.create_dataset("temp_is_line", data=is_line)
+
+    with h5py.File(h5_path, "r") as f:
+        return GrizliTemplateSampler.from_hdf5(f["sampler"], cpu_count=1)
 
 
 @dataclass
