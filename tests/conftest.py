@@ -890,7 +890,6 @@ class MockTemplateSampler(TemplateSampler):
     """
 
     sampler_type: str = "mock"
-    line_name_key: str = "name"
 
     def __init__(
         self,
@@ -1078,6 +1077,11 @@ class MockTemplateSampler(TemplateSampler):
                 key = str(name)
                 if key in self._line_bank:
                     line_bank += self._line_bank[key]
+                else:
+                    for part in key.split("+"):
+                        part = part.strip()
+                        if part in self._line_bank:
+                            line_bank += self._line_bank[part]
         spectra, _ = self._gather_from_bank(
             line_bank,
             self._last_seeds,

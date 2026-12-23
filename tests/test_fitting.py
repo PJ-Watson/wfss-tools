@@ -23,7 +23,7 @@ from wfss_tools.fitting.nnls import (
     _solve_nnls,
 )
 from wfss_tools.imaging.aligner import BeamAligner
-from wfss_tools.samplers.lines import CLOUDY_LINE_MAP
+from wfss_tools.samplers.lines import DEFAULT_USE_LINES, resolve_line
 from wfss_tools.sed.base import NullSEDFitter
 
 
@@ -70,7 +70,7 @@ def test_nnls_solvers_dense_sparse_and_gram_polish() -> None:
 
 def test_deduplicate_region_spectra_and_line_table() -> None:
     """
-    Verify template deduplication and ``CLOUDY_LINE_MAP`` schema integrity.
+    Verify template deduplication and ``DEFAULT_USE_LINES`` integrity.
     """
     spec_a = np.array([1.0, 2.0, 3.0])
     spec_b = np.array([2.0, 1.0, 0.5])
@@ -97,10 +97,10 @@ def test_deduplicate_region_spectra_and_line_table() -> None:
     keep_ids = deduplicate_region_spectra(spectra, template_ids=tids)
     assert np.array_equal(keep_ids, keep)
 
-    assert len(CLOUDY_LINE_MAP) > 0
-    for entry in CLOUDY_LINE_MAP:
-        assert entry["wave"] > 0
-        assert any(k in entry for k in ("name", "grizli", "cloudy"))
+    assert len(DEFAULT_USE_LINES) > 0
+    for name in DEFAULT_USE_LINES:
+        spec = resolve_line(name)
+        assert spec.wave > 0
 
 
 def _prepare_binned_for_fitting(tmp_path: Path, dataset: dict[str, Any]) -> Path:
@@ -243,10 +243,7 @@ def test_multiregion_fit_and_hdf5_round_trip(
         },
     }
 
-    use_lines = [
-        {"name": "Ha", "wave": 6564.697},
-        {"name": "OIII-5007", "wave": 5008.240},
-    ]
+    use_lines = ["Ha", "OIII-5007"]
 
     with MultiRegionFit(
         config=cfg,
