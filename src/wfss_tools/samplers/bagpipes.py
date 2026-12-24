@@ -5,8 +5,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
-from itertools import repeat
 from pathlib import Path
 from typing import Any, Self
 
@@ -14,16 +12,7 @@ import h5py
 import numpy as np
 from bagpipes import config
 from bagpipes.utils import parse_fit_instructions
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, air_to_vac
-
-# Grizli is much faster, but shouldn't be a required dependency
-try:
-    from grizli.utils_numba.interp import interp_conserve_c as interp_conserve_flux
-except ImportError:
-    from spectres import spectres
-
-    interp_conserve_flux = partial(spectres, fill=0.0)
-
+from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
 from numpy.typing import ArrayLike, NDArray
 
 from wfss_tools.config import ConfigSection, resolve_n_cores, validate_number
@@ -798,10 +787,12 @@ class BagpipesTemplateSampler(TemplateSampler):
             (e.g. ``"H  1  6562.80A"``). If ``None``, all emission lines
             are modelled.
         cpu_count : int or None, optional
-            Number of worker processes for wavelength resampling. ``1``
-            runs strictly in-process without spawning a pool; ``None``
-            (default) uses ``self.cpu_count``; negative values resolve via
-            `~wfss_tools.config.resolve_n_cores`.
+            Number of worker processes used to limit BLAS/OpenMP
+            threadpools via `limit_threadpools`. Accepted for interface
+            parity with other samplers. Emission-line dispersion runs
+            in-process via `BagpipesSpecGenerator.gen_emline_spectra`.
+            ``None`` (default) uses ``self.cpu_count``, whereas negative
+            values are resolved via `~wfss_tools.config.resolve_n_cores`.
         """
         eff_cpu_count = (
             self.cpu_count if cpu_count is None else resolve_n_cores(cpu_count)
@@ -821,6 +812,7 @@ class BagpipesTemplateSampler(TemplateSampler):
 
             if emline is None:
                 cloudy_lines = np.asarray(self.line_names.copy())
+                lines_arg: list[str] | None = None
             else:
                 cloudy_list = self._translate_to_cloudy_lines(emline)
                 if not cloudy_list:
@@ -832,29 +824,21 @@ class BagpipesTemplateSampler(TemplateSampler):
                     return
                 # Ensure that emission lines will always be an array
                 cloudy_lines = np.asarray(cloudy_list)
+                lines_arg = cloudy_list
 
             self.emline = cloudy_lines
 
             params_2d = np.atleast_2d(np.asarray(self.model_params, dtype=np.float64))
-            void_rows = self._as_void_rows(params_2d)
-            _, unique_idxs, unique_inv = np.unique(
-                void_rows, return_index=True, return_inverse=True
-            )
+            if params_2d.shape[1] == 0:
+                unique_idxs = np.zeros(1, dtype=np.intp)
+                unique_inv = np.zeros(params_2d.shape[0], dtype=np.intp)
+            else:
+                void_rows = self._as_void_rows(params_2d)
+                _, unique_idxs, unique_inv = np.unique(
+                    void_rows, return_index=True, return_inverse=True
+                )
             unique_params = params_2d[unique_idxs]
             unique_line_fluxes = self.model_line_fluxes[unique_idxs]
-
-            use_pool = eff_cpu_count > 1 and len(unique_params) > 1
-            if use_pool and (
-                not hasattr(self, "_process_pool")
-                or getattr(self, "_process_pool_size", None) != eff_cpu_count
-            ):
-                self.initialise_process_pool(eff_cpu_count)
-
-            try:
-                model_wavs_rf = self.dummy_spec_gen.model_gal.wavelengths
-            except Exception:
-                self.dummy_spec_gen.sample_spec(unique_params[0])
-                model_wavs_rf = self.dummy_spec_gen.model_gal.wavelengths
 
             if "redshift" in self.param_names:
                 z_idx = int((np.array(self.param_names) == "redshift").argmax())
@@ -883,121 +867,13 @@ class BagpipesTemplateSampler(TemplateSampler):
                     "`model_comp`, or `fit_instructions`."
                 )
 
-            # Find the exact index of each emission line name
-            # (order must be preserved)
-            sorter = np.argsort(self.line_names)
-            emline_idxs = sorter[
-                np.searchsorted(self.line_names, cloudy_lines, sorter=sorter)
-            ]
-
-            emline_wavs_rf = self.line_wavs_rf[emline_idxs] * (
-                1 + (self.model_comp["nebular"].get("velshift", 0) / (3 * 10**5))
+            unique_emline_spectra = self.dummy_spec_gen.gen_emline_spectra(
+                line_fluxes=unique_line_fluxes,
+                redshifts=model_redshifts,
+                lines=lines_arg,
+                dtype=float_dtype,
             )
-
-            wav_idxs = np.abs(model_wavs_rf[:, np.newaxis] - emline_wavs_rf).argmin(
-                axis=0
-            )
-
-            line_templates = np.zeros((len(unique_params), len(model_wavs_rf)))
-
-            for wav_idx, line_idx in zip(wav_idxs, emline_idxs):
-                width = (model_wavs_rf[wav_idx + 1] - model_wavs_rf[wav_idx - 1]) / 2
-
-                line_templates[:, wav_idx] += unique_line_fluxes[:, line_idx] / width
-
-            # Replicate the same sampling used within bagpipes
-            if "veldisp" in list(self.model_comp):
-                vres = 3 * 10**5 / config.R_spec / 2.0
-                sigma_pix = self.model_comp["veldisp"] / vres
-                k_size = 4 * int(sigma_pix + 1)
-                x_kernel_pix = np.arange(-k_size, k_size + 1)
-
-                kernel = np.exp(-(x_kernel_pix**2) / (2 * sigma_pix**2))
-                kernel /= np.trapezoid(kernel)  # Explicitly normalise kernel
-
-                model_wavs_rf = model_wavs_rf[k_size:-k_size]
-
-                convolved_line_templates = np.apply_along_axis(
-                    np.convolve, -1, line_templates, kernel, mode="valid"
-                )
-
-            else:
-                convolved_line_templates = line_templates
-
-            redshifted_wavs = (1 + model_redshifts)[:, np.newaxis] * model_wavs_rf
-
-            if "R_curve" in list(self.model_comp):
-                oversample = 4  # Number of samples per FWHM at resolution R
-                new_wavs = self.dummy_spec_gen.model_gal._get_R_curve_wav_sampling(
-                    oversample=oversample
-                )
-
-                if use_pool:
-                    resampled_spectra = np.array(
-                        self.process_pool.starmap(
-                            interp_conserve_flux,
-                            zip(
-                                repeat(new_wavs),
-                                redshifted_wavs,
-                                convolved_line_templates,
-                            ),
-                        )
-                    )
-                else:
-                    resampled_spectra = np.array(
-                        [
-                            interp_conserve_flux(new_wavs, w, f)
-                            for w, f in zip(redshifted_wavs, convolved_line_templates)
-                        ]
-                    )
-
-                redshifted_wavs = np.tile(
-                    new_wavs[np.newaxis, :], (resampled_spectra.shape[0], 1)
-                )
-
-                sigma_pix = oversample / 2.35  # sigma width of kernel in pixels
-                k_size = 4 * int(sigma_pix + 1)
-                x_kernel_pix = np.arange(-k_size, k_size + 1)
-
-                kernel = np.exp(-(x_kernel_pix**2) / (2 * sigma_pix**2))
-                kernel /= np.trapezoid(kernel)  # Explicitly normalise kernel
-
-                # Disperse non-uniformly sampled spectrum
-                # spectrum = np.convolve(spectrum, kernel, mode="valid")
-                convolved_line_templates = np.apply_along_axis(
-                    np.convolve, -1, resampled_spectra, kernel, mode="valid"
-                )
-                redshifted_wavs = redshifted_wavs[:, k_size:-k_size]
-
-            vac_redshifted_wavs = air_to_vac(redshifted_wavs)
-
-            if use_pool:
-                self.model_emline_spectra = np.array(
-                    self.process_pool.starmap(
-                        interp_conserve_flux,
-                        zip(
-                            repeat(self.spec_wavs),
-                            vac_redshifted_wavs,
-                            convolved_line_templates,
-                        ),
-                    )
-                )
-            else:
-                self.model_emline_spectra = np.array(
-                    [
-                        interp_conserve_flux(self.spec_wavs, w, f)
-                        for w, f in zip(vac_redshifted_wavs, convolved_line_templates)
-                    ]
-                )
-
-            self.model_emline_spectra /= (1 + model_redshifts)[:, np.newaxis]
-
-            self.model_emline_spectra = self.model_emline_spectra[unique_inv]
-
-            if self.dummy_spec_gen.model_gal.spec_units == "mujy":
-                self.model_emline_spectra /= (
-                    10**-29 * 2.9979 * 10**18 / self.spec_wavs**2
-                )
+            self.model_emline_spectra = unique_emline_spectra[unique_inv]
 
     @staticmethod
     def worker_gen_spec_and_fluxes(

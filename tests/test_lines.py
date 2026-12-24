@@ -271,6 +271,103 @@ def test_bagpipes_sampler_canonical_to_cloudy_translation() -> None:
     assert sampler._translate_to_cloudy_lines("CIV-1549") == []
 
 
+def test_bagpipes_sampler_hdf5_reload_gen_emline_spectra(tmp_path: Path) -> None:
+    """
+    Verify `BagpipesTemplateSampler` generates line spectra after HDF5 reload.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory fixture.
+    """
+    import h5py
+
+    pytest.importorskip("bagpipes")
+    from bagpipes import config as bp_config
+    from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
+
+    from wfss_tools.samplers.bagpipes import BagpipesTemplateSampler
+    from wfss_tools.samplers.base import TemplateSampler
+    from wfss_tools.utils import float_dtype
+
+    z = 0.5
+    spec_wavs = np.arange(9500.0, 10200.0, 10.0)
+    fit_instructions = {
+        "redshift": z,
+        "exponential": {
+            "massformed": 9.0,
+            "age": 0.1,
+            "tau": 0.5,
+            "metallicity": 0.4,
+        },
+        "nebular": {"logU": -2.5},
+    }
+    gen = BagpipesSpecGenerator(
+        fit_instructions=fit_instructions, veldisp=100.0, spec_wavs=spec_wavs
+    )
+    full_flux, line_dict = gen.sample_spec([], return_line_fluxes=True)
+    line_names = np.asarray(bp_config.line_names)
+    line_vec = np.array([line_dict[str(k)] for k in line_names], dtype=np.float64)
+
+    sampler = BagpipesTemplateSampler.__new__(BagpipesTemplateSampler)
+    TemplateSampler.__init__(sampler, n_regions=1, seed=2744)
+    sampler.posterior_ids = np.array([1])
+    sampler.posterior_dir = None
+    sampler.cpu_count = 1
+    sampler.veldisp = 100.0
+    sampler.spec_wavs = spec_wavs
+    sampler.fit_instructions = fit_instructions
+    sampler.model_params = np.empty((1, 0), dtype=np.float64)
+    sampler.model_line_fluxes = line_vec[np.newaxis, :]
+    sampler.model_spectra = full_flux[np.newaxis, :].astype(float_dtype)
+
+    h5_path = tmp_path / "bp_sampler.h5"
+    with h5py.File(h5_path, "w") as h5f:
+        sampler.to_hdf5(h5f.create_group("template_sampler"))
+
+    with h5py.File(h5_path, "r") as h5f:
+        restored = TemplateSampler.load_from_hdf5(h5f["template_sampler"])
+
+    assert restored.posterior_dir is None
+    assert restored.model_line_fluxes.shape == (1, len(line_names))
+
+    # Single line: H-alpha
+    restored.gen_emline_spectra("Ha")
+    assert restored.emline.tolist() == ["H  1  6562.80A"]
+    assert restored.model_emline_spectra.shape == (1, spec_wavs.size)
+    assert restored.model_emline_spectra.dtype == float_dtype
+    ha_spec = restored.model_emline_spectra[0]
+    np.testing.assert_allclose(
+        np.trapezoid(ha_spec, spec_wavs),
+        line_dict["H  1  6562.80A"],
+        rtol=2e-2,
+    )
+    assert np.argmax(ha_spec) == np.argmax(full_flux)
+
+    # Blended line: Ha+NII has >= Ha flux
+    restored.gen_emline_spectra("Ha+NII")
+    assert set(restored.emline.tolist()) == {
+        "H  1  6562.80A",
+        "N  2  6548.05A",
+        "N  2  6583.45A",
+    }
+    assert np.sum(restored.model_emline_spectra) > np.sum(ha_spec)
+
+    # Missing line returns zeros cleanly
+    restored.gen_emline_spectra("CIV-1549")
+    assert restored.emline.size == 0
+    assert np.all(restored.model_emline_spectra == 0.0)
+
+    # None includes all lines
+    restored.gen_emline_spectra(None)
+    assert restored.emline.size == len(line_names)
+    assert restored.model_emline_spectra.shape == (1, spec_wavs.size)
+    assert np.any(restored.model_emline_spectra > 0.0)
+
+    # Lazy reload must not have needed to instantiate model_gal
+    assert restored.dummy_spec_gen.model_gal is None
+
+
 def test_agn_sampler_and_multiregion_fit_with_string_use_lines(
     tmp_path: Path,
 ) -> None:
